@@ -42,7 +42,7 @@ public:
 	void                                    InitializeGpu(VideoOut::VideoOutDriver* video_out);
 	void                                    ShutdownGpu();
 	[[nodiscard]] GuestGpu&                 GetGpu() const;
-	[[nodiscard]] VideoOut::VideoOutDriver& GetVideoOut() const;
+	[[nodiscard]] VideoOut::VideoOutDriver* GetVideoOut() const;
 
 	Common::Mutex&      GetMutex() { return m_mutex; }
 	CommandScheduler&   GetCommandScheduler() { return m_command_scheduler; }
