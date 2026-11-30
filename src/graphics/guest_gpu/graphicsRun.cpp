@@ -10,6 +10,7 @@
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -998,7 +999,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		GetScheduler().DeferPriorityOperation(
 		    [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
 			    renderer.TriggerInterrupt(event_id, interrupt_context_id);
-		    });
+		    },
+		    GuestRange {});
 	}
 }
 
@@ -1101,7 +1103,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 		    auto* video_out = renderer.GetVideoOut();
 		    EXIT_NOT_IMPLEMENTED(video_out == nullptr);
 		    video_out->CompleteFlip(request);
-	    });
+	    }, GuestRange {});
 	GetScheduler().Flush();
 }
 
@@ -1110,7 +1112,7 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	EXIT_NOT_IMPLEMENTED(m_renderer.GetVideoOut() == nullptr);
 	m_renderer.GetVideoOut()->PrepareFlip(request_id, command);
 	GetScheduler().DeferPriorityOperation(
-	    [this, request_id] { m_renderer.GetVideoOut()->CompleteFlip(request_id); });
+	    [this, request_id] { m_renderer.GetVideoOut()->CompleteFlip(request_id); }, GuestRange {});
 	GetScheduler().Flush();
 }
 
