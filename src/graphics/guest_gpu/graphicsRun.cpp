@@ -998,7 +998,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		GetScheduler().DeferPriorityOperation(
 		    [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
 			    renderer.TriggerInterrupt(event_id, interrupt_context_id);
-		    });
+		    },
+		    GuestRange {});
 	}
 }
 
@@ -1099,7 +1100,8 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	GetScheduler().DeferPriorityOperation(
 	    [&renderer = m_renderer, request] { 
 			EXIT_NOT_IMPLEMENTED(renderer.GetVideoOut() == nullptr);
-			renderer.GetVideoOut()->CompleteFlip(request); });
+			renderer.GetVideoOut()->CompleteFlip(request); },
+	    GuestRange {});
 	GetScheduler().Flush();
 }
 
@@ -1108,7 +1110,8 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	EXIT_NOT_IMPLEMENTED(m_renderer.GetVideoOut() == nullptr);
 	m_renderer.GetVideoOut()->PrepareFlip(request_id, command);
 	GetScheduler().DeferPriorityOperation(
-	    [this, request_id] { m_renderer.GetVideoOut()->CompleteFlip(request_id); });
+	    [this, request_id] { m_renderer.GetVideoOut()->CompleteFlip(request_id); },
+	    GuestRange {});
 	GetScheduler().Flush();
 }
 
