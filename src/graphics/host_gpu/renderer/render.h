@@ -100,6 +100,22 @@ public:
 
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering() const;
+	void BindGraphicsPipeline(vk::Pipeline pipeline) const {
+		if (m_bound_graphics_pipeline != pipeline) {
+			m_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+			m_bound_graphics_pipeline = pipeline;
+		}
+	}
+	void InvalidateGraphicsPipeline() const noexcept { m_bound_graphics_pipeline = nullptr; }
+	void BindIndexBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::IndexType type) const {
+		if (m_bound_index_buffer != buffer || m_bound_index_offset != offset ||
+		    m_bound_index_type != type) {
+			m_buffer.bindIndexBuffer(buffer, offset, type);
+			m_bound_index_buffer = buffer;
+			m_bound_index_offset = offset;
+			m_bound_index_type   = type;
+		}
+	}
 
 	[[nodiscard]] vk::CommandBuffer Handle() const noexcept { return m_buffer; }
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
@@ -123,7 +139,11 @@ private:
 	GraphicContext&     m_graphics;
 	vk::CommandBuffer   m_buffer = nullptr;
 	mutable RenderState m_render_state;
-	mutable bool        m_rendering   = false;
+	mutable bool        m_rendering               = false;
+	mutable vk::Pipeline   m_bound_graphics_pipeline = nullptr;
+	mutable vk::Buffer     m_bound_index_buffer      = nullptr;
+	mutable vk::DeviceSize m_bound_index_offset      = 0;
+	mutable vk::IndexType  m_bound_index_type        = vk::IndexType::eUint16;
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;
@@ -189,6 +209,7 @@ private:
 	void                      BindImage(ImageId id, bool storage);
 	void                      BindRenderTarget(ImageId id);
 	void                      ResetBindings();
+	void                      InvalidateCachedTargets() noexcept { m_cached_rt.valid = false; }
 	[[nodiscard]] bool        TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
 	                                                     const CommandBuffer&          buffer);
 	[[nodiscard]] bool TryConsumeComputeFill(const ShaderComputeInputInfo& input,
@@ -212,12 +233,47 @@ private:
 		bool    unclamped    = false;
 	};
 
+	struct CachedRenderTargets {
+		bool                                                   valid                = false;
+		const HW::Context*                                     ctx                  = nullptr;
+		uint64_t                                               rt_gen               = 0;
+		uint64_t                                               resolve_epoch        = 0;
+		uint64_t                                               host_epoch           = 0;
+		uint64_t                                               draw_window          = 0;
+		uint64_t                                               tick                 = 0;
+		uint32_t                                               mrt_mask             = 0;
+		bool                                                   has_clear_keys       = false;
+		bool                                                   had_depth_load_clear = false;
+		std::array<vk::ImageView, RENDER_COLOR_ATTACHMENTS_MAX> color_views {};
+		vk::ImageView                                          depth_view           = nullptr;
+		RenderState                                            rendering {};
+	};
+
+	struct CachedIndexBuffer {
+		uint64_t       address            = 0;
+		uint64_t       size               = 0;
+		uint32_t       guest_element_size = 0;
+		uint64_t       draw_window        = 0;
+		uint64_t       tick               = 0;
+		uint64_t       unmap_epoch        = 0;
+		uint64_t       stream_pos         = 0;
+		bool           is_stream          = false;
+		vk::Buffer     buffer             = nullptr;
+		vk::DeviceSize offset             = 0;
+		vk::IndexType  type               = vk::IndexType::eUint16;
+	};
+
 	RenderContext&                        m_context;
 	bool                                  m_lod_stats = Config::LodStatsEnabled();
-	GraphicsBindings                     m_graphics_bindings;
+	GraphicsBindings                      m_graphics_bindings;
 	// The current draw's targets; PrepareDrawRenderState resolves them again for each draw.
 	DrawTargets                           m_targets;
-	PreparedBindings                     m_compute_bindings;
+	CachedRenderTargets                   m_cached_rt;
+	CachedIndexBuffer                     m_cached_ib;
+	bool                                  m_rt_cache_hit            = false;
+	uint64_t                              m_last_ps_bindings_epoch  = 0;
+	const ShaderModule*                   m_last_ps_bindings_module = nullptr;
+	PreparedBindings                      m_compute_bindings;
 	std::vector<ImageId>                  m_bound_images;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;

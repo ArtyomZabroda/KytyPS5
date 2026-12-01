@@ -332,6 +332,7 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 	if (!depth_copy && !stencil_copy) {
 		return false;
 	}
+	InvalidateCachedTargets();
 
 	auto  read_desc  = MakeDepthTargetDesc(buffer, z);
 	auto  write_desc = MakeDepthTargetDesc(buffer, z, true);

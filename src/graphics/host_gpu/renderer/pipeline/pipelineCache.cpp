@@ -287,7 +287,8 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
-                                              ShaderRecompiler::IR::PushData::Window& push_data) {
+                                              ShaderRecompiler::IR::PushData::Window& push_data,
+                                              Program** out_program, size_t* out_module_index) {
 	const auto user_data = std::span(params.user_data).first(params.user_data_count);
 	ShaderRecompiler::IR::SrtRuntime runtime {
 	    .user_data                  = user_data,
@@ -321,10 +322,49 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	m_lookup_key.hash            = params.hash;
 	m_lookup_key.user_data_count = params.user_data_count;
 	BuildStageStaticKey(input_info, m_lookup_key.static_state);
-	auto entry = m_program_cache.find(m_lookup_key);
+
+	auto entry = m_program_cache.end();
+	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+		if (m_last_vs.program != nullptr && m_lookup_key == m_last_vs.key) {
+			auto& cached = *m_last_vs.program;
+			const auto bind_cached = [&](const ShaderModule& module) {
+				input_info.stage = {.module = &module, .resources = &cached.resources};
+				module.info.bindings.AdvancePushData(push_data, module.info.stage);
+				if (out_program != nullptr) *out_program = &cached;
+				if (out_module_index != nullptr) {
+					*out_module_index = static_cast<size_t>(&module - cached.modules.data());
+				}
+				return &module;
+			};
+			if (cached.skip_dispatch) return nullptr;
+			bool          source_changed_fast = false;
+			ShaderModule* module_fast         = nullptr;
+			if (cached.call_source) {
+				source_changed_fast = cached.RefreshCallSource(runtime);
+				if (!source_changed_fast) module_fast = cached.FindModule<true>(runtime, push_data);
+			} else {
+				module_fast = cached.FindModule<false>(runtime, push_data);
+			}
+			if (module_fast != nullptr) return bind_cached(*module_fast);
+		}
+	}
+
+	entry = m_program_cache.find(m_lookup_key);
 	const auto bind = [&](const ShaderModule& module) {
-		input_info.stage = {.module = &module, .resources = &entry->second.resources};
+		auto& cached = entry->second;
+		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+			if (options.stage != ShaderType::TessellationControl &&
+			    options.stage != ShaderType::TessellationEvaluation) {
+				m_last_vs.key     = entry->first;
+				m_last_vs.program = &cached;
+			}
+		}
+		input_info.stage = {.module = &module, .resources = &cached.resources};
 		module.info.bindings.AdvancePushData(push_data, module.info.stage);
+		if (out_program != nullptr) *out_program = &cached;
+		if (out_module_index != nullptr) {
+			*out_module_index = static_cast<size_t>(&module - cached.modules.data());
+		}
 		return &module;
 	};
 	bool source_changed = false;
@@ -683,7 +723,16 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 	}
 	ShaderParams pixel_params;
-	if (pixel_active) {
+	const auto&  shaders = command.GetShaders();
+	const bool   ps_static_hit =
+	    pixel_active && m_last_ps.program != nullptr && m_last_ps.ctx == &context &&
+	    m_last_ps.sh == &shaders && m_last_ps.ps_prog_gen == shaders.PsProgGen() &&
+	    m_last_ps.ps_context_gen == context.PsContextGen() &&
+	    m_last_ps.prim_gen == user_config.PrimGen() && m_last_ps.mesh_active == mesh_active &&
+	    m_last_ps.tess_active == tess_active &&
+	    m_last_ps.object_primitive_id == object_primitive_id &&
+	    m_last_ps.color_output_mask == color_output_mask;
+	if (pixel_active && !ps_static_hit) {
 		std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
 		    target_export_mapping {};
 		for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
@@ -794,14 +843,95 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
 	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
 	if (pixel_active) {
-		const auto& pixel_module = *GetProgram(pixel_params, pixel_info, push_data);
-		for (const auto& output: pixel_module.info.info.outputs) {
-			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
-			    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
-				state.mrt_mask |= 1u << output.location;
+		auto&       render_ctx  = command.GetContext();
+		const auto  draw_window = render_ctx.GetBufferCache().DrawWindow();
+		const auto  host_epoch  = render_ctx.UnmapEpoch();
+		const auto  ps_udata_gen = shaders.PsUdataGen();
+		const ShaderModule* pixel_module = nullptr;
+
+		if (ps_static_hit && m_last_ps.program->call_source == nullptr &&
+		    m_last_ps.module_index < m_last_ps.program->modules.size()) {
+			auto&       cached_mod = m_last_ps.program->modules[m_last_ps.module_index];
+			const bool  full_hit =
+			    m_last_ps.ps_udata_gen == ps_udata_gen &&
+			    m_last_ps.draw_window == draw_window && m_last_ps.host_epoch == host_epoch &&
+			    m_last_ps.push_window == push_data && !cached_mod.info.info.uses_image_heap;
+			if (full_hit) {
+				pixel_info       = m_last_ps.pixel_info;
+				pixel_info.stage = {.module = &cached_mod, .resources = &m_last_ps.program->resources};
+				cached_mod.info.bindings.AdvancePushData(push_data, cached_mod.info.stage);
+				state.mrt_mask     = m_last_ps.mrt_mask;
+				state.ps_unchanged = true;
+				pixel_module       = &cached_mod;
+			} else {
+				const auto udata_span =
+				    std::span(pixel_regs.ps_user_sgpr.value).first(m_last_ps.pixel_params.user_data_count);
+				ShaderRecompiler::IR::SrtRuntime ps_runtime {
+				    .user_data                  = udata_span,
+				    .shader_base                = m_last_ps.pixel_params.Base(),
+				    .read_specialization_memory = ReadShaderGuestMemory,
+				    .image_heap                 = m_image_heap,
+				};
+				if (auto* found_mod = m_last_ps.program->FindModule<false>(ps_runtime, push_data)) {
+					const auto push_before = push_data;
+					pixel_info             = m_last_ps.pixel_info;
+					pixel_info.stage       = {.module    = found_mod,
+					                          .resources = &m_last_ps.program->resources};
+					found_mod->info.bindings.AdvancePushData(push_data, found_mod->info.stage);
+					m_last_ps.module_index =
+					    static_cast<size_t>(found_mod - m_last_ps.program->modules.data());
+					m_last_ps.ps_udata_gen = ps_udata_gen;
+					m_last_ps.draw_window  = draw_window;
+					m_last_ps.host_epoch   = host_epoch;
+					m_last_ps.push_window  = push_before;
+					pixel_module           = found_mod;
+				} else {
+					pixel_info       = m_last_ps.pixel_info;
+					pixel_info.stage = {};
+					pixel_params     = m_last_ps.pixel_params;
+				}
 			}
 		}
-		state.mrt_mask &= color_output_mask;
+
+		if (pixel_module == nullptr) {
+			const auto push_before = push_data;
+			Program*   out_prog    = nullptr;
+			size_t     out_mod_idx = 0;
+			pixel_module           = GetProgram(pixel_params, pixel_info, push_data, &out_prog, &out_mod_idx);
+			if (out_prog != nullptr && !out_prog->skip_dispatch) {
+				m_last_ps.ctx                 = &context;
+				m_last_ps.sh                  = &shaders;
+				m_last_ps.ps_prog_gen         = shaders.PsProgGen();
+				m_last_ps.ps_context_gen      = context.PsContextGen();
+				m_last_ps.ps_udata_gen        = ps_udata_gen;
+				m_last_ps.prim_gen            = user_config.PrimGen();
+				m_last_ps.draw_window         = draw_window;
+				m_last_ps.host_epoch          = host_epoch;
+				m_last_ps.mesh_active         = mesh_active;
+				m_last_ps.tess_active         = tess_active;
+				m_last_ps.object_primitive_id = object_primitive_id;
+				m_last_ps.color_output_mask   = color_output_mask;
+				m_last_ps.push_window         = push_before;
+				m_last_ps.pixel_params        = pixel_params;
+				m_last_ps.pixel_info          = pixel_info;
+				m_last_ps.pixel_info.stage    = {};
+				m_last_ps.program             = out_prog;
+				m_last_ps.module_index        = out_mod_idx;
+			}
+		}
+
+		if (!state.ps_unchanged) {
+			for (const auto& output: pixel_module->info.info.outputs) {
+				if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
+				    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
+					state.mrt_mask |= 1u << output.location;
+				}
+			}
+			state.mrt_mask &= color_output_mask;
+			if (m_last_ps.program != nullptr) {
+				m_last_ps.mrt_mask = state.mrt_mask;
+			}
+		}
 	}
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
 		GetProgram(vertex_params[i], vertex_info[i], push_data);
@@ -844,16 +974,68 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	const bool mesh        = stages[0]->info.stage == ShaderType::Mesh;
 	const auto color_count = targets.color_count;
 
-	auto&             ctx = command.GetRegisters();
+	auto&                  ctx            = command.GetRegisters();
+	const auto&            user_config    = command.GetUserConfig();
+	std::array<uint64_t, 4> stage_ids {};
+	for (uint32_t i = 0; i < stages.size(); i++) {
+		if (stages[i] != nullptr) {
+			stage_ids[i] = stages[i]->id;
+		}
+	}
+
+	const auto alpha_blend_source =
+	    ps_active ? ps_input_info.alpha_blend_source : ShaderAlphaBlendSource::None;
+	if (!tessellation && !mesh && m_last_gfx.pipeline != nullptr && m_last_gfx.ctx == &ctx &&
+	    m_last_gfx.pipeline_static_gen == ctx.PipelineStaticGen() &&
+	    m_last_gfx.rt_gen == ctx.RtGen() && m_last_gfx.prim_gen == user_config.PrimGen() &&
+	    m_last_gfx.stage_ids == stage_ids && m_last_gfx.topology == state.topology &&
+	    m_last_gfx.primitive_restart_enable == state.primitive_restart_enable &&
+	    m_last_gfx.ps_active == ps_active && m_last_gfx.mrt_mask == state.mrt_mask &&
+	    m_last_gfx.alpha_blend_source == alpha_blend_source &&
+	    vs_input_info.buffers_num >= 0 &&
+	    vs_input_info.buffers_num <= ShaderVertexInputInfo::RES_MAX &&
+	    vs_input_info.resources_num >= 0 &&
+	    vs_input_info.resources_num <= ShaderVertexInputInfo::RES_MAX &&
+	    m_last_gfx.vertex_input.binding_count == static_cast<uint8_t>(vs_input_info.buffers_num) &&
+	    m_last_gfx.vertex_input.attribute_count ==
+	        static_cast<uint8_t>(vs_input_info.resources_num)) {
+		bool vi_match = true;
+		for (int binding = 0; binding < vs_input_info.buffers_num; binding++) {
+			const auto& buffer = vs_input_info.buffers[binding];
+			const auto& prev   = m_last_gfx.vertex_input.bindings[binding];
+			if (prev.stride != buffer.stride ||
+			    prev.instance != static_cast<uint8_t>(buffer.fetch_index != 0)) {
+				vi_match = false;
+				break;
+			}
+		}
+		if (vi_match) {
+			for (int attribute = 0; attribute < vs_input_info.resources_num; attribute++) {
+				const auto binding = vs_input_info.resources_dst[attribute].buffer_index;
+				if (binding < 0 || binding >= vs_input_info.buffers_num) {
+					vi_match = false;
+					break;
+				}
+				const auto& prev = m_last_gfx.vertex_input.attributes[attribute];
+				const auto  offset =
+				    static_cast<uint32_t>(vs_input_info.resources[attribute].Base48() -
+				                          vs_input_info.buffers[binding].addr);
+				if (prev.offset != offset || prev.binding != static_cast<uint8_t>(binding) ||
+				    prev.format != vs_input_info.resources[attribute].RawFormat()) {
+					vi_match = false;
+					break;
+				}
+			}
+		}
+		if (vi_match) {
+			return *m_last_gfx.pipeline;
+		}
+	}
 
 	const HW::ModeControl& mc = ctx.GetModeControl();
 
 	GraphicsPipelineKey key {};
-	for (uint32_t i = 0; i < stages.size(); i++) {
-		if (stages[i] != nullptr) {
-			key.stage_ids[i] = stages[i]->id;
-		}
-	}
+	key.stage_ids = stage_ids;
 	auto&    static_params      = key.static_params;
 	auto&    rendering          = key.rendering;
 	uint32_t attachment_samples = 0;
@@ -994,7 +1176,24 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;
+	const auto update_last_gfx = [&] {
+		if (!tessellation && !mesh) {
+			m_last_gfx.ctx                      = &ctx;
+			m_last_gfx.pipeline_static_gen      = ctx.PipelineStaticGen();
+			m_last_gfx.rt_gen                   = ctx.RtGen();
+			m_last_gfx.prim_gen                 = user_config.PrimGen();
+			m_last_gfx.stage_ids                = stage_ids;
+			m_last_gfx.topology                 = state.topology;
+			m_last_gfx.primitive_restart_enable = state.primitive_restart_enable;
+			m_last_gfx.ps_active                = ps_active;
+			m_last_gfx.mrt_mask                 = state.mrt_mask;
+			m_last_gfx.alpha_blend_source       = alpha_blend_source;
+			m_last_gfx.vertex_input             = key.vertex_input;
+			m_last_gfx.pipeline                 = &pipeline;
+		}
+	};
 	if (!inserted) {
+		update_last_gfx();
 		return pipeline;
 	}
 
@@ -1013,6 +1212,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	}
 	StorePipeline(key);
 	CheckpointDriverCache();
+	update_last_gfx();
 
 	return pipeline;
 }

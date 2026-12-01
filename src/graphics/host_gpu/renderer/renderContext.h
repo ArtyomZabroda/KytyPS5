@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/eventQueue.h"
 
+#include <atomic>
 #include <memory>
 #include <shared_mutex>
 #include <span>
@@ -62,6 +63,12 @@ public:
 	
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 	[[nodiscard]] bool InvalidateMemory(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] uint64_t HostInvalidateEpoch() const noexcept {
+		return m_host_invalidate_epoch.load(std::memory_order_relaxed);
+	}
+	[[nodiscard]] uint64_t UnmapEpoch() const noexcept {
+		return m_unmap_epoch.load(std::memory_order_relaxed);
+	}
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
@@ -108,6 +115,8 @@ private:
 
 	Common::Mutex                        m_interrupt_mutex;
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;
+	std::atomic<uint64_t>                m_host_invalidate_epoch {1};
+	std::atomic<uint64_t>                m_unmap_epoch {1};
 };
 
 } // namespace Libs::Graphics

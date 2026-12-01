@@ -71,6 +71,7 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		return true;
 	}
 	if (access == PageFaultAccess::Write) {
+		m_host_invalidate_epoch.fetch_add(1, std::memory_order_relaxed);
 		m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
@@ -102,6 +103,7 @@ bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	if (!IsMapped(vaddr, size)) {
 		return false;
 	}
+	m_host_invalidate_epoch.fetch_add(1, std::memory_order_relaxed);
 	m_buffer_cache.InvalidateMemory(vaddr, size);
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	m_image_heap.InvalidateMemory(vaddr, size);
@@ -158,6 +160,8 @@ void RenderContext::UnmapMemoryRanges(Ranges ranges) {
 			m_command_scheduler.Finish();
 			m_command_scheduler.WaitPriorityOperations(tick);
 		}
+		m_host_invalidate_epoch.fetch_add(1, std::memory_order_relaxed);
+		m_unmap_epoch.fetch_add(1, std::memory_order_relaxed);
 		for (const auto& [vaddr, size]: ranges) {
 			m_buffer_cache.InvalidateMemory(vaddr, size);
 			m_texture_cache.UnmapMemory(vaddr, size);

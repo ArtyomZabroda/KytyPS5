@@ -36,6 +36,7 @@
 #include <limits>
 #include <span>
 #include <vector>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -678,6 +679,26 @@ static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
 	return {buffer.Handle(), offset, data.size_bytes()};
 }
 
+static vk::DescriptorBufferInfo NativeUploadCached(RenderContext&            context,
+                                                   std::span<const uint32_t> data,
+                                                   CachedStreamUpload&       cache) {
+	EXIT_IF(data.empty());
+	auto&      stream = context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+	const auto tick   = context.GetCommandScheduler().CurrentTick();
+	const auto h      = XXH3_64bits(data.data(), data.size_bytes());
+	if (cache.info.buffer != nullptr && cache.hash == h &&
+	    cache.size_bytes == data.size_bytes() && cache.tick == tick &&
+	    stream.Position() - cache.stream_pos <= stream.Size() / 8) {
+		return cache.info;
+	}
+	cache.info       = NativeUpload(context, data);
+	cache.hash       = h;
+	cache.size_bytes = data.size_bytes();
+	cache.tick       = tick;
+	cache.stream_pos = stream.Position();
+	return cache.info;
+}
+
 void RenderExecutor::BindImage(ImageId id, bool storage) {
 	if (!id) {
 		return;
@@ -758,7 +779,10 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 	KYTY_PROFILER_FUNCTION();
 	auto& cache = m_context.GetBufferCache();
 	for (auto* stage: stages) {
-		auto&       prepared = *stage;
+		auto& prepared = *stage;
+		if (prepared.skip_buffer_rebind) {
+			continue;
+		}
 		const auto& program  = prepared.runtime->module->info;
 		const auto& snapshot = *prepared.runtime->resources;
 		const auto& layout   = program.bindings;
@@ -811,6 +835,12 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 
 void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
+	auto& stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+	if (prepared.skip_buffer_rebind &&
+	    prepared.cached_buffers_tick == m_context.GetCommandScheduler().CurrentTick() &&
+	    stream.Position() - prepared.cached_buffers_stream_pos <= stream.Size() / 8) {
+		return;
+	}
 	const auto& program  = prepared.runtime->module->info;
 	const auto& snapshot = *prepared.runtime->resources;
 	const auto& layout   = program.bindings;
@@ -823,9 +853,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
+	bool any_written = false;
 	for (const auto& resource: program.info.buffers) {
 		const auto index = resource.descriptor_index;
 		if (index == UINT32_MAX) continue;
+		any_written |= resource.written;
 		uint32_t buffer_offset = 0;
 		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
 		                                              resource, buffer_offset);
@@ -835,11 +867,18 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		    static_cast<uint32_t>(prepared.buffer_sources[index].size + buffer_offset);
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0) {
-		prepared.flattened_srt = NativeUpload(m_context, snapshot.flattened_srt);
+		prepared.flattened_srt =
+		    NativeUploadCached(m_context, snapshot.flattened_srt, prepared.cached_srt_upload);
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] != 0) {
-		prepared.shader_data_buffer = NativeUpload(m_context, prepared.shader_data);
+		prepared.shader_data_buffer =
+		    NativeUploadCached(m_context, prepared.shader_data, prepared.cached_shader_data_upload);
 	}
+	prepared.cached_buffers_readonly    = !any_written;
+	prepared.cached_buffers_window      = m_context.GetBufferCache().DrawWindow();
+	prepared.cached_buffers_tick        = m_context.GetCommandScheduler().CurrentTick();
+	prepared.cached_buffers_unmap_epoch = m_context.UnmapEpoch();
+	prepared.cached_buffers_stream_pos  = stream.Position();
 }
 
 void RenderExecutor::RebindImages(PreparedBindings& prepared) {
@@ -848,6 +887,9 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	const auto& snapshot      = *prepared.runtime->resources;
 	auto&       images        = prepared.images;
 	auto&       texture_cache = m_context.GetTextureCache();
+	const auto  resolve_epoch = m_context.GetResolveCache().Epoch();
+	const auto  tex_inv_epoch = texture_cache.InvalidateEpoch();
+	const auto  draw_window   = m_context.GetBufferCache().DrawWindow();
 	// Acquire each view before a later overlapping descriptor can replace its image.
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (!images[i].image_id) continue;
@@ -859,8 +901,20 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			          images[i].desc.type == TextureCache::BindingType::Storage);
 		}
 		auto& binding = images[i];
-		binding.mip_views.clear();
+		if (!binding.image_id) continue;
 		const auto& resource = program.info.images[i];
+		if (resource.mip_mode != ShaderRecompiler::IR::ImageMipMode::Dynamic &&
+		    binding.desc.type == TextureCache::BindingType::Texture &&
+		    binding.image_view != nullptr && binding.view_resolve_epoch == resolve_epoch &&
+		    binding.view_tex_inv_epoch == tex_inv_epoch &&
+		    binding.view_draw_window == draw_window) {
+			auto& cur_image = texture_cache.m_slot_images[binding.image_id];
+			if (!cur_image.IsCpuDirty() && !cur_image.IsBufferModified()) {
+				cur_image.tick_accessed_last = texture_cache.m_gc_tick;
+				continue;
+			}
+		}
+		binding.mip_views.clear();
 		if (resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
 			EXIT_IF(resource.mip_count == 0u ||
 			        resource.mip_count != binding.desc.view_info.level_count);
@@ -876,6 +930,11 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			binding.image_view = binding.mip_views.front();
 		} else {
 			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
+			if (binding.desc.type == TextureCache::BindingType::Texture) {
+				binding.view_resolve_epoch = resolve_epoch;
+				binding.view_tex_inv_epoch = tex_inv_epoch;
+				binding.view_draw_window   = draw_window;
+			}
 		}
 	}
 }
@@ -903,6 +962,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 		EXIT_IF(!target.image_id);
 		auto& old_image = cache.m_slot_images[target.image_id];
 		if (!old_image.registered || old_image.binding.needs_rebind) {
+			InvalidateCachedTargets();
 			old_image.binding = {};
 			target.desc.view_info.base_level = target.guest_mip_level;
 			target.desc.view_info.base_layer = target.guest_array_layer;
@@ -914,6 +974,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	if (auto& depth = targets.depth; depth.image_id) {
 		auto& old_image = cache.m_slot_images[depth.image_id];
 		if (!old_image.registered || old_image.binding.needs_rebind) {
+			InvalidateCachedTargets();
 			old_image.binding = {};
 			depth.image_id    = cache.FindImage(depth.desc);
 			BindRenderTarget(depth.image_id);

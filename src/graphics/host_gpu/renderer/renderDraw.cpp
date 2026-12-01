@@ -37,6 +37,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -44,7 +45,9 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -77,6 +80,470 @@ std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t index_offset,
 
 	return {vertex_offset, instance_offset};
 }
+
+namespace {
+
+template <typename VkHppHandle>
+uint64_t VkHandleBits(VkHppHandle h) {
+	return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(static_cast<typename VkHppHandle::CType>(h)));
+}
+
+uint64_t HashU64Span(std::span<const uint64_t> words, uint64_t seed = 0) {
+	return words.empty() ? seed : XXH3_64bits_withSeed(words.data(), words.size_bytes(), seed);
+}
+
+uint64_t HashU32Span(std::span<const uint32_t> words, uint64_t seed = 0) {
+	return words.empty() ? seed : XXH3_64bits_withSeed(words.data(), words.size_bytes(), seed);
+}
+
+uint64_t HashBuffers(const std::vector<vk::DescriptorBufferInfo>& bufs) {
+	uint64_t h = 0x9e3779b97f4a7c15ull ^ bufs.size();
+	for (const auto& b: bufs) {
+		const std::array<uint64_t, 3> words {VkHandleBits(b.buffer), b.offset, b.range};
+		h = HashU64Span(words, h);
+	}
+	return h;
+}
+
+uint64_t HashImages(const std::vector<TextureBinding>& imgs) {
+	uint64_t h = 0xbf58476d1ce4e5b9ull ^ imgs.size();
+	for (const auto& img: imgs) {
+		const std::array<uint64_t, 3> words {
+		    static_cast<uint64_t>(img.image_id.index),
+		    VkHandleBits(img.image_view),
+		    static_cast<uint64_t>(img.layout),
+		};
+		h = HashU64Span(words, h);
+	}
+	return h;
+}
+
+uint64_t HashSamplers(const std::vector<vk::Sampler>& samplers) {
+	uint64_t h = 0x94d049bb133111ebull ^ samplers.size();
+	for (const auto& s: samplers) {
+		const uint64_t w = VkHandleBits(s);
+		h                = XXH3_64bits_withSeed(&w, sizeof(w), h);
+	}
+	return h;
+}
+
+uint64_t HashStageBindings(const PreparedBindings& pb) {
+	if (pb.runtime == nullptr || pb.runtime->module == nullptr || pb.runtime->resources == nullptr) {
+		return 0;
+	}
+	const std::array<uint64_t, 6> parts {
+	    pb.runtime->module->id,
+	    HashBuffers(pb.buffers),
+	    HashImages(pb.images),
+	    HashSamplers(pb.samplers),
+	    HashU32Span(pb.runtime->resources->flattened_srt),
+	    HashU32Span(pb.shader_data),
+	};
+	return HashU64Span(parts);
+}
+
+uint64_t HashRenderState(const RenderState& rs) {
+	uint64_t h = 0x517cc1b727220a95ull;
+	const std::array<uint32_t, 4> dims {rs.width, rs.height, rs.num_layers, rs.num_color_attachments};
+	h = HashU32Span(dims, h);
+	auto hash_att = [&](const RenderAttachment& a) {
+		const std::array<uint64_t, 5> words {
+		    VkHandleBits(a.image_view),
+		    static_cast<uint64_t>(a.image_layout),
+		    a.clear_value[0],
+		    a.clear_value[1],
+		    (uint64_t {a.has_depth} << 0u) | (uint64_t {a.depth_clear} << 1u) |
+		        (uint64_t {a.has_stencil} << 2u) | (uint64_t {a.stencil_clear} << 3u),
+		};
+		h = HashU64Span(words, h);
+	};
+	for (uint32_t i = 0; i < rs.num_color_attachments; ++i) {
+		hash_att(rs.color_attachments[i]);
+	}
+	hash_att(rs.depth_stencil_attachment);
+	return h;
+}
+
+struct DrawReuseTelemetry {
+	struct PrevDraw {
+		bool     valid          = false;
+		uint64_t draw_window    = 0;
+		uint64_t tick           = 0;
+		uint64_t rendering_hash = 0;
+		uint64_t rt_ids_hash    = 0;
+		uint64_t vs_mod         = 0;
+		uint64_t ps_mod         = 0;
+		uint64_t pipeline       = 0;
+		uint64_t vs_udata       = 0;
+		uint64_t ps_udata       = 0;
+		uint64_t vs_srt         = 0;
+		uint64_t ps_srt         = 0;
+		uint64_t shader_data    = 0;
+		uint64_t vb_exact       = 0;
+		uint64_t vb_handles     = 0;
+		uint64_t ib_handle      = 0;
+		uint64_t ib_exact       = 0;
+		uint64_t vs_bufs        = 0;
+		uint64_t ps_bufs        = 0;
+		uint64_t vs_imgs        = 0;
+		uint64_t ps_imgs        = 0;
+		uint64_t vs_bind        = 0;
+		uint64_t ps_bind        = 0;
+	};
+
+	int      current_frame     = -1;
+	uint64_t frames_accum      = 0;
+	uint64_t total_draws       = 0;
+	uint64_t pair_draws        = 0;
+	uint64_t indexed_draws     = 0;
+	uint64_t indirect_draws    = 0;
+	uint64_t mesh_draws        = 0;
+	uint64_t push_desc_draws   = 0;
+	uint64_t image_heap_draws  = 0;
+	uint64_t window_changes    = 0;
+	uint64_t tick_changes      = 0;
+	uint64_t same_window       = 0;
+	uint64_t same_rendering    = 0;
+	uint64_t same_rt_ids       = 0;
+	uint64_t same_vs_prog      = 0;
+	uint64_t same_ps_prog      = 0;
+	uint64_t same_pipeline     = 0;
+	uint64_t same_vs_udata     = 0;
+	uint64_t same_ps_udata     = 0;
+	uint64_t same_vs_srt       = 0;
+	uint64_t same_ps_srt       = 0;
+	uint64_t same_shader_data  = 0;
+	uint64_t same_vb_exact     = 0;
+	uint64_t same_vb_handles   = 0;
+	uint64_t same_ib_handle    = 0;
+	uint64_t same_ib_exact     = 0;
+	uint64_t same_vs_bufs      = 0;
+	uint64_t same_ps_bufs      = 0;
+	uint64_t same_vs_imgs      = 0;
+	uint64_t same_ps_imgs      = 0;
+	uint64_t same_all_bindings = 0;
+
+	// Within-frame cardinality sets (cleared each frame, summed into *_accum).
+	std::unordered_set<uint64_t> frame_pipelines;
+	std::unordered_set<uint64_t> frame_vs_progs;
+	std::unordered_set<uint64_t> frame_ps_progs;
+	std::unordered_set<uint64_t> frame_vs_binds;
+	std::unordered_set<uint64_t> frame_ps_binds;
+	std::unordered_set<uint64_t> frame_full_binds;
+	std::unordered_set<uint64_t> frame_buf_ranges;
+	std::unordered_set<uint64_t> frame_buf_handles;
+	std::unordered_set<uint64_t> frame_tex_views;
+	uint64_t                     frame_buf_binds_total = 0;
+	uint64_t                     frame_tex_binds_total = 0;
+
+	uint64_t uniq_pipelines_accum   = 0;
+	uint64_t uniq_vs_progs_accum    = 0;
+	uint64_t uniq_ps_progs_accum    = 0;
+	uint64_t uniq_vs_binds_accum    = 0;
+	uint64_t uniq_ps_binds_accum    = 0;
+	uint64_t uniq_full_binds_accum  = 0;
+	uint64_t uniq_buf_ranges_accum  = 0;
+	uint64_t uniq_buf_handles_accum = 0;
+	uint64_t uniq_tex_views_accum   = 0;
+	uint64_t total_buf_binds_accum  = 0;
+	uint64_t total_tex_binds_accum  = 0;
+
+	PrevDraw prev;
+
+	void FlushFrameCardinality() {
+		if (current_frame < 0) {
+			return;
+		}
+		frames_accum++;
+		uniq_pipelines_accum += frame_pipelines.size();
+		uniq_vs_progs_accum += frame_vs_progs.size();
+		uniq_ps_progs_accum += frame_ps_progs.size();
+		uniq_vs_binds_accum += frame_vs_binds.size();
+		uniq_ps_binds_accum += frame_ps_binds.size();
+		uniq_full_binds_accum += frame_full_binds.size();
+		uniq_buf_ranges_accum += frame_buf_ranges.size();
+		uniq_buf_handles_accum += frame_buf_handles.size();
+		uniq_tex_views_accum += frame_tex_views.size();
+		total_buf_binds_accum += frame_buf_binds_total;
+		total_tex_binds_accum += frame_tex_binds_total;
+
+		frame_pipelines.clear();
+		frame_vs_progs.clear();
+		frame_ps_progs.clear();
+		frame_vs_binds.clear();
+		frame_ps_binds.clear();
+		frame_full_binds.clear();
+		frame_buf_ranges.clear();
+		frame_buf_handles.clear();
+		frame_tex_views.clear();
+		frame_buf_binds_total = 0;
+		frame_tex_binds_total = 0;
+	}
+
+	void PrintAndReset() {
+		const double f = static_cast<double>(frames_accum);
+		const double d = static_cast<double>(total_draws);
+		const double p = pair_draws > 0 ? static_cast<double>(pair_draws) : 1.0;
+		auto         pct = [](uint64_t n, double denom) { return 100.0 * static_cast<double>(n) / denom; };
+
+		std::printf(
+		    "\n[DrawReuseTelemetry] frames=%llu draws/frame=%.1f (indexed=%.1f%% indirect=%.1f%% "
+		    "mesh=%.1f%% push_desc=%.1f%% image_heap=%.1f%%) windows/frame=%.1f submits/frame=%.1f\n"
+		    "  Consecutive reuse: same_win=%.1f%% same_rendering=%.1f%% same_rt_ids=%.1f%% "
+		    "same_vs=%.1f%% same_ps=%.1f%% same_pipe=%.1f%%\n"
+		    "  Consecutive data : same_vs_udata=%.1f%% same_ps_udata=%.1f%% "
+		    "same_vs_srt=%.1f%% same_ps_srt=%.1f%% same_shdata=%.1f%%\n"
+		    "  Consecutive geom : same_vb_exact=%.1f%% same_vb_handles=%.1f%% "
+		    "same_ib_handle=%.1f%% same_ib_exact=%.1f%%\n"
+		    "  Consecutive desc : same_vs_bufs=%.1f%% same_ps_bufs=%.1f%% "
+		    "same_vs_imgs=%.1f%% same_ps_imgs=%.1f%% same_all_bind=%.1f%%\n"
+		    "  Frame cardinality: uniq_pipe=%.1f uniq_vs=%.1f uniq_ps=%.1f "
+		    "uniq_vs_bind=%.1f uniq_ps_bind=%.1f uniq_full_bind=%.1f\n"
+		    "  Resource reuse   : buf_binds/frame=%.1f uniq_buf_ranges=%.1f uniq_buf_handles=%.1f | "
+		    "tex_binds/frame=%.1f uniq_tex_views=%.1f\n",
+		    static_cast<unsigned long long>(frames_accum), d / f, pct(indexed_draws, d),
+		    pct(indirect_draws, d), pct(mesh_draws, d), pct(push_desc_draws, d),
+		    pct(image_heap_draws, d), static_cast<double>(window_changes) / f,
+		    static_cast<double>(tick_changes) / f, pct(same_window, p), pct(same_rendering, p),
+		    pct(same_rt_ids, p), pct(same_vs_prog, p), pct(same_ps_prog, p), pct(same_pipeline, p),
+		    pct(same_vs_udata, p), pct(same_ps_udata, p), pct(same_vs_srt, p), pct(same_ps_srt, p),
+		    pct(same_shader_data, p), pct(same_vb_exact, p), pct(same_vb_handles, p),
+		    pct(same_ib_handle, p), pct(same_ib_exact, p), pct(same_vs_bufs, p),
+		    pct(same_ps_bufs, p), pct(same_vs_imgs, p), pct(same_ps_imgs, p),
+		    pct(same_all_bindings, p), static_cast<double>(uniq_pipelines_accum) / f,
+		    static_cast<double>(uniq_vs_progs_accum) / f,
+		    static_cast<double>(uniq_ps_progs_accum) / f,
+		    static_cast<double>(uniq_vs_binds_accum) / f,
+		    static_cast<double>(uniq_ps_binds_accum) / f,
+		    static_cast<double>(uniq_full_binds_accum) / f,
+		    static_cast<double>(total_buf_binds_accum) / f,
+		    static_cast<double>(uniq_buf_ranges_accum) / f,
+		    static_cast<double>(uniq_buf_handles_accum) / f,
+		    static_cast<double>(total_tex_binds_accum) / f,
+		    static_cast<double>(uniq_tex_views_accum) / f);
+		std::fflush(stdout);
+
+		frames_accum = total_draws = pair_draws = indexed_draws = indirect_draws = mesh_draws = 0;
+		push_desc_draws = image_heap_draws = window_changes = tick_changes = same_window = 0;
+		same_rendering = same_rt_ids = same_vs_prog = same_ps_prog = same_pipeline = 0;
+		same_vs_udata = same_ps_udata = same_vs_srt = same_ps_srt = same_shader_data = 0;
+		same_vb_exact = same_vb_handles = same_ib_handle = same_ib_exact = 0;
+		same_vs_bufs = same_ps_bufs = same_vs_imgs = same_ps_imgs = same_all_bindings = 0;
+		uniq_pipelines_accum = uniq_vs_progs_accum = uniq_ps_progs_accum = 0;
+		uniq_vs_binds_accum = uniq_ps_binds_accum = uniq_full_binds_accum = 0;
+		uniq_buf_ranges_accum = uniq_buf_handles_accum = uniq_tex_views_accum = 0;
+		total_buf_binds_accum = total_tex_binds_accum = 0;
+	}
+
+	template <typename DrawCallInfoT, typename PreparedVertexBuffersT, typename PreparedIndexBufferT>
+	void RecordDraw(const CommandBuffer& buffer, const DrawCallInfoT& draw,
+	                const DrawRenderState& state, const DrawTargets& targets,
+	                const RenderState& rendering, const PipelineCache::Pipeline& pipeline,
+	                const PreparedBindings& vs_pb, const PreparedBindings& ps_pb,
+	                const PreparedVertexBuffersT& vertex_bindings,
+	                const PreparedIndexBufferT& index_binding, bool mesh_active, bool indirect) {
+		auto&      ctx         = buffer.GetContext();
+		const int  frame_num   = ctx.GetGpu().GetFrameNum();
+		const auto draw_window = ctx.GetBufferCache().DrawWindow();
+		const auto tick        = ctx.GetCommandScheduler().CurrentTick();
+
+		if (frame_num != current_frame) {
+			FlushFrameCardinality();
+			current_frame = frame_num;
+			if (frames_accum >= 60 && total_draws > 0) {
+				PrintAndReset();
+			}
+		}
+
+		total_draws++;
+		if (draw.indexed) indexed_draws++;
+		if (indirect) indirect_draws++;
+		if (mesh_active) mesh_draws++;
+		if (pipeline.uses_push_descriptors) push_desc_draws++;
+		if (pipeline.uses_image_heap) image_heap_draws++;
+
+		const uint64_t rendering_hash = HashRenderState(rendering);
+		uint64_t       rt_ids_hash    = static_cast<uint64_t>(targets.color_count);
+		for (uint32_t i = 0; i < targets.color_count; ++i) {
+			const uint64_t idv = targets.colors[i].image_id.index;
+			rt_ids_hash        = XXH3_64bits_withSeed(&idv, sizeof(idv), rt_ids_hash);
+		}
+		const uint64_t depth_idv = targets.depth.image_id.index;
+		rt_ids_hash              = XXH3_64bits_withSeed(&depth_idv, sizeof(depth_idv), rt_ids_hash);
+
+		const uint64_t vs_mod = vs_pb.runtime && vs_pb.runtime->module ? vs_pb.runtime->module->id : 0;
+		const uint64_t ps_mod =
+		    state.ps_active && ps_pb.runtime && ps_pb.runtime->module ? ps_pb.runtime->module->id : 0;
+		const uint64_t pipe_h = VkHandleBits(pipeline.pipeline);
+
+		const uint64_t vs_udata =
+		    vs_pb.runtime && vs_pb.runtime->resources ? HashU32Span(vs_pb.runtime->resources->user_data) : 0;
+		const uint64_t ps_udata =
+		    state.ps_active && ps_pb.runtime && ps_pb.runtime->resources
+		        ? HashU32Span(ps_pb.runtime->resources->user_data)
+		        : 0;
+		const uint64_t vs_srt =
+		    vs_pb.runtime && vs_pb.runtime->resources
+		        ? HashU32Span(vs_pb.runtime->resources->flattened_srt)
+		        : 0;
+		const uint64_t ps_srt =
+		    state.ps_active && ps_pb.runtime && ps_pb.runtime->resources
+		        ? HashU32Span(ps_pb.runtime->resources->flattened_srt)
+		        : 0;
+		const std::array<uint64_t, 2> sh_parts {
+		    HashU32Span(vs_pb.shader_data),
+		    state.ps_active ? HashU32Span(ps_pb.shader_data) : 0,
+		};
+		const uint64_t sh_data_h = HashU64Span(sh_parts);
+
+		uint64_t vb_handles = vertex_bindings.count;
+		uint64_t vb_exact   = vertex_bindings.count;
+		if (!mesh_active) {
+			for (uint32_t i = 0; i < vertex_bindings.count; ++i) {
+				const uint64_t bh = VkHandleBits(vertex_bindings.buffers[i]);
+				vb_handles        = XXH3_64bits_withSeed(&bh, sizeof(bh), vb_handles);
+				const std::array<uint64_t, 3> w {bh, vertex_bindings.offsets[i], vertex_bindings.sizes[i]};
+				vb_exact = HashU64Span(w, vb_exact);
+			}
+		}
+
+		const std::array<uint64_t, 2> ib_h_words {
+		    VkHandleBits(index_binding.buffer),
+		    static_cast<uint64_t>(index_binding.type),
+		};
+		const uint64_t ib_handle = HashU64Span(ib_h_words);
+		const std::array<uint64_t, 3> ib_e_words {
+		    ib_h_words[0],
+		    index_binding.offset,
+		    ib_h_words[1],
+		};
+		const uint64_t ib_exact = HashU64Span(ib_e_words);
+
+		const uint64_t vs_bufs = HashBuffers(vs_pb.buffers);
+		const uint64_t ps_bufs = state.ps_active ? HashBuffers(ps_pb.buffers) : 0;
+		const uint64_t vs_imgs = HashImages(vs_pb.images);
+		const uint64_t ps_imgs = state.ps_active ? HashImages(ps_pb.images) : 0;
+		const uint64_t vs_bind = HashStageBindings(vs_pb);
+		const uint64_t ps_bind = state.ps_active ? HashStageBindings(ps_pb) : 0;
+
+		if (prev.valid) {
+			pair_draws++;
+			if (draw_window != prev.draw_window) {
+				window_changes++;
+			} else {
+				same_window++;
+			}
+			if (tick != prev.tick) {
+				tick_changes++;
+			}
+			if (rendering_hash == prev.rendering_hash) same_rendering++;
+			if (rt_ids_hash == prev.rt_ids_hash) same_rt_ids++;
+			const bool s_vs = vs_mod != 0 && vs_mod == prev.vs_mod;
+			const bool s_ps = ps_mod == prev.ps_mod;
+			const bool s_p  = pipe_h == prev.pipeline;
+			if (s_vs) same_vs_prog++;
+			if (s_ps) same_ps_prog++;
+			if (s_p) same_pipeline++;
+			if (s_vs && vs_udata == prev.vs_udata) same_vs_udata++;
+			if (s_ps && ps_udata == prev.ps_udata) same_ps_udata++;
+			if (s_vs && vs_srt == prev.vs_srt) same_vs_srt++;
+			if (s_ps && ps_srt == prev.ps_srt) same_ps_srt++;
+			if (sh_data_h == prev.shader_data) same_shader_data++;
+			if (!mesh_active && vb_exact == prev.vb_exact) same_vb_exact++;
+			if (!mesh_active && vb_handles == prev.vb_handles) same_vb_handles++;
+			if (draw.indexed && ib_handle == prev.ib_handle) same_ib_handle++;
+			if (draw.indexed && ib_exact == prev.ib_exact) same_ib_exact++;
+			const bool s_vb = vs_bufs == prev.vs_bufs;
+			const bool s_pb = ps_bufs == prev.ps_bufs;
+			const bool s_vi = vs_imgs == prev.vs_imgs;
+			const bool s_pi = ps_imgs == prev.ps_imgs;
+			if (s_vb) same_vs_bufs++;
+			if (s_pb) same_ps_bufs++;
+			if (s_vi) same_vs_imgs++;
+			if (s_pi) same_ps_imgs++;
+			if (s_p && s_vb && s_pb && s_vi && s_pi && vs_srt == prev.vs_srt &&
+			    ps_srt == prev.ps_srt && sh_data_h == prev.shader_data) {
+				same_all_bindings++;
+			}
+		}
+
+		prev = {
+		    .valid          = true,
+		    .draw_window    = draw_window,
+		    .tick           = tick,
+		    .rendering_hash = rendering_hash,
+		    .rt_ids_hash    = rt_ids_hash,
+		    .vs_mod         = vs_mod,
+		    .ps_mod         = ps_mod,
+		    .pipeline       = pipe_h,
+		    .vs_udata       = vs_udata,
+		    .ps_udata       = ps_udata,
+		    .vs_srt         = vs_srt,
+		    .ps_srt         = ps_srt,
+		    .shader_data    = sh_data_h,
+		    .vb_exact       = vb_exact,
+		    .vb_handles     = vb_handles,
+		    .ib_handle      = ib_handle,
+		    .ib_exact       = ib_exact,
+		    .vs_bufs        = vs_bufs,
+		    .ps_bufs        = ps_bufs,
+		    .vs_imgs        = vs_imgs,
+		    .ps_imgs        = ps_imgs,
+		    .vs_bind        = vs_bind,
+		    .ps_bind        = ps_bind,
+		};
+
+		// Within-frame cardinality.
+		frame_pipelines.insert(pipe_h);
+		if (vs_mod != 0) frame_vs_progs.insert(vs_mod);
+		if (ps_mod != 0) frame_ps_progs.insert(ps_mod);
+		frame_vs_binds.insert(vs_bind);
+		if (state.ps_active) frame_ps_binds.insert(ps_bind);
+		const std::array<uint64_t, 3> full_parts {pipe_h, vs_bind, ps_bind};
+		frame_full_binds.insert(HashU64Span(full_parts));
+
+		auto record_stage_res = [&](const PreparedBindings& pb) {
+			for (const auto& bs: pb.buffer_sources) {
+				if (bs.address == 0 || bs.size == 0) continue;
+				frame_buf_binds_total++;
+				const std::array<uint64_t, 2> r {bs.address, bs.size};
+				frame_buf_ranges.insert(HashU64Span(r));
+			}
+			for (const auto& b: pb.buffers) {
+				if (b.buffer != nullptr) frame_buf_handles.insert(VkHandleBits(b.buffer));
+			}
+			for (const auto& img: pb.images) {
+				if (!img.image_id) continue;
+				frame_tex_binds_total++;
+				if (img.image_view != nullptr) frame_tex_views.insert(VkHandleBits(img.image_view));
+			}
+		};
+		record_stage_res(vs_pb);
+		if (state.ps_active) record_stage_res(ps_pb);
+		if (!mesh_active) {
+			for (uint32_t i = 0; i < vertex_bindings.count; ++i) {
+				if (vertex_bindings.buffers[i] == nullptr) continue;
+				frame_buf_binds_total++;
+				const uint64_t bh = VkHandleBits(vertex_bindings.buffers[i]);
+				frame_buf_handles.insert(bh);
+				const std::array<uint64_t, 3> r {bh, vertex_bindings.offsets[i], vertex_bindings.sizes[i]};
+				frame_buf_ranges.insert(HashU64Span(r));
+			}
+		}
+		if (draw.indexed && index_binding.buffer != nullptr) {
+			frame_buf_binds_total++;
+			const uint64_t bh = VkHandleBits(index_binding.buffer);
+			frame_buf_handles.insert(bh);
+			const std::array<uint64_t, 3> r {bh, index_binding.offset, static_cast<uint64_t>(index_binding.type)};
+			frame_buf_ranges.insert(HashU64Span(r));
+		}
+	}
+};
+
+DrawReuseTelemetry g_draw_reuse_telemetry;
+const bool         g_draw_reuse_telemetry_enabled = std::getenv("KYTY_DRAW_TELEMETRY") != nullptr;
+
+} // namespace
 
 static std::atomic<uint32_t> g_draw_state_log_count   = 0;
 static std::atomic<uint32_t> g_draw_input_log_count   = 0;
@@ -445,7 +912,59 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
                                                  std::span<PreparedBindings* const> stages) {
 	EXIT_IF(colors == nullptr || color_count > RENDER_COLOR_ATTACHMENTS_MAX);
 	feedback_aspects = {};
-	auto&       cache = m_context.GetTextureCache();
+	auto& cache      = m_context.GetTextureCache();
+
+	if (m_rt_cache_hit && !m_cached_rt.had_depth_load_clear &&
+	    m_cached_rt.resolve_epoch == m_context.GetResolveCache().Epoch() &&
+	    m_cached_rt.host_epoch == m_context.GetTextureCache().InvalidateEpoch()) {
+		bool can_reuse = true;
+		for (uint32_t i = 0; i < color_count; i++) {
+			if (cache.GetImage(colors[i].image_id).binding.is_bound) {
+				can_reuse = false;
+				break;
+			}
+		}
+		if (can_reuse && depth.image_id && cache.GetImage(depth.image_id).binding.is_bound) {
+			can_reuse = false;
+		}
+		if (can_reuse) {
+			for (uint32_t i = 0; i < color_count; i++) {
+				auto&       target = colors[i];
+				auto&       image  = cache.GetImage(target.image_id);
+				const auto& view   = target.desc.view_info;
+				constexpr auto layout = vk::ImageLayout::eColorAttachmentOptimal;
+				constexpr auto access = vk::AccessFlagBits2::eColorAttachmentRead |
+				                        vk::AccessFlagBits2::eColorAttachmentWrite;
+				image.binding.attachment_layout = layout;
+				image.binding.attachment_access = access;
+				if (image.backing.state.layout != layout ||
+				    image.backing.state.access_mask != access) {
+					image.Transit(layout, access,
+					              ImageSubresourceRange {view.base_level, view.level_count,
+					                                     view.base_layer, view.layer_count},
+					              buffer.Handle());
+				}
+			}
+			if (depth.image_id) {
+				auto&      image  = cache.GetImage(depth.image_id);
+				const auto& view  = depth.desc.view_info;
+				const auto layout = depth_attachment_layout(depth);
+				constexpr auto access = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+				                        vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+				image.binding.attachment_layout = layout;
+				image.binding.attachment_access = access;
+				if (image.backing.state.layout != layout ||
+				    image.backing.state.access_mask != access) {
+					image.Transit(layout, access,
+					              ImageSubresourceRange {view.base_level, view.level_count,
+					                                     view.base_layer, view.layer_count},
+					              buffer.Handle());
+				}
+			}
+			return m_cached_rt.rendering;
+		}
+	}
+
 	RenderState state {};
 	state.width                 = std::numeric_limits<uint32_t>::max();
 	state.height                = std::numeric_limits<uint32_t>::max();
@@ -557,6 +1076,21 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	EXIT_IF(state.width == 0 || state.height == 0 || state.num_layers == 0 ||
 	        state.width == std::numeric_limits<uint32_t>::max() ||
 	        state.height == std::numeric_limits<uint32_t>::max());
+	if (!feedback_aspects && m_cached_rt.ctx == &buffer.GetRegisters() &&
+	    m_cached_rt.rt_gen == buffer.GetRegisters().RtGen() &&
+	    m_cached_rt.resolve_epoch == m_context.GetResolveCache().Epoch() &&
+	    m_cached_rt.host_epoch == m_context.GetTextureCache().InvalidateEpoch() &&
+	    !depth.load_clear_aspects) {
+		for (uint32_t i = 0; i < color_count; i++) {
+			m_cached_rt.color_views[i] = state.color_attachments[colors[i].target_slot].image_view;
+		}
+		m_cached_rt.depth_view           = state.depth_stencil_attachment.image_view;
+		m_cached_rt.rendering            = state;
+		m_cached_rt.had_depth_load_clear = false;
+		m_cached_rt.valid                = true;
+	} else {
+		m_cached_rt.valid = false;
+	}
 	return state;
 }
 
@@ -573,6 +1107,7 @@ bool RenderExecutor::ConsumeMetadataColorOperation(CommandBuffer& buffer) {
 	const auto& ctx  = buffer.GetRegisters();
 	const auto  mode = ctx.GetColorControl().mode;
 	if (mode == static_cast<uint8_t>(CbColorMode::EliminateFastClear)) {
+		InvalidateCachedTargets();
 		// FCE can precede any ordinary draw. Discover the target to materialize its native
 		// clear metadata before the expanded image is sampled.
 		RenderColorInfo target {};
@@ -580,8 +1115,12 @@ bool RenderExecutor::ConsumeMetadataColorOperation(CommandBuffer& buffer) {
 		return true;
 	}
 	// Metadata/decompression shaders must not export colors into the expanded image.
-	return mode == static_cast<uint8_t>(CbColorMode::FmaskDecompress) ||
-	       mode == static_cast<uint8_t>(CbColorMode::DccDecompress);
+	const bool is_meta = mode == static_cast<uint8_t>(CbColorMode::FmaskDecompress) ||
+	                     mode == static_cast<uint8_t>(CbColorMode::DccDecompress);
+	if (is_meta) {
+		InvalidateCachedTargets();
+	}
+	return is_meta;
 }
 
 // vertex_offset is the first vertex of non-indexed draws.
@@ -832,6 +1371,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
 	// Vertex programs the host cannot run are not compiled.
 	if (state.vertex_info[0].stage.module == nullptr) {
+		m_rt_cache_hit = false;
+		InvalidateCachedTargets();
 		return false;
 	}
 	// An empty screen scissor rasterizes nothing in any viewport, so only vertex-stage buffer
@@ -841,9 +1382,36 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	     vp.screen_scissor_bottom <= vp.screen_scissor_top) &&
 	    std::ranges::none_of(state.VertexStages(), HasShaderBufferWrites,
 	                         &ShaderVertexInputInfo::stage)) {
+		m_rt_cache_hit = false;
+		InvalidateCachedTargets();
 		return false;
 	}
-	auto& targets       = m_targets;
+	auto&       targets       = m_targets;
+	const auto& hw            = buffer.GetRegisters();
+	const auto  resolve_epoch = m_context.GetResolveCache().Epoch();
+	const auto  host_epoch    = m_context.GetTextureCache().InvalidateEpoch();
+	const auto  draw_window   = m_context.GetBufferCache().DrawWindow();
+	const auto  tick          = m_context.GetCommandScheduler().CurrentTick();
+	if (m_cached_rt.valid && m_cached_rt.ctx == &hw && m_cached_rt.rt_gen == hw.RtGen() &&
+	    m_cached_rt.mrt_mask == state.mrt_mask && m_cached_rt.resolve_epoch == resolve_epoch &&
+	    m_cached_rt.host_epoch == host_epoch && !m_cached_rt.had_depth_load_clear &&
+	    (!m_cached_rt.has_clear_keys ||
+	     (m_cached_rt.draw_window == draw_window && m_cached_rt.tick == tick))) {
+		auto& cache = m_context.GetTextureCache();
+		for (uint32_t i = 0; i < targets.color_count; i++) {
+			const auto id = targets.colors[i].image_id;
+			cache.m_slot_images[id].tick_accessed_last = cache.m_gc_tick;
+			BindRenderTarget(id);
+		}
+		if (targets.depth.image_id) {
+			const auto id = targets.depth.image_id;
+			cache.m_slot_images[id].tick_accessed_last = cache.m_gc_tick;
+			BindRenderTarget(id);
+		}
+		m_rt_cache_hit = true;
+		return true;
+	}
+	m_rt_cache_hit      = false;
 	targets.color_count = 0;
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 		if ((state.mrt_mask & (1u << slot)) != 0) {
@@ -880,8 +1448,28 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 
 	if (targets.color_count == 0 && !targets.depth.image_id && !state.ps_active) {
 		LogFramebufferSkip(draw.Name(), targets.depth, buffer, draw.index_count, 0);
+		InvalidateCachedTargets();
 		return false;
 	}
+
+	bool has_clear_keys = false;
+	for (uint32_t i = 0; i < targets.color_count; i++) {
+		const auto kind = targets.colors[i].desc.info.metadata.kind;
+		if (kind == ImageMetadataKind::Dcc || kind == ImageMetadataKind::Cmask) {
+			has_clear_keys = true;
+			break;
+		}
+	}
+	m_cached_rt.ctx                  = &hw;
+	m_cached_rt.rt_gen               = hw.RtGen();
+	m_cached_rt.resolve_epoch        = resolve_epoch;
+	m_cached_rt.host_epoch           = host_epoch;
+	m_cached_rt.draw_window          = draw_window;
+	m_cached_rt.tick                 = tick;
+	m_cached_rt.mrt_mask             = state.mrt_mask;
+	m_cached_rt.has_clear_keys       = has_clear_keys;
+	m_cached_rt.had_depth_load_clear = false;
+	m_cached_rt.valid                = false;
 
 	return true;
 }
@@ -916,11 +1504,11 @@ static void CommitVertexBuffers(vk::CommandBuffer            vk_buffer,
 	}
 }
 
-static void CommitIndexBuffer(vk::CommandBuffer vk_buffer, const PreparedIndexBuffer& prepared) {
+static void CommitIndexBuffer(const CommandBuffer& buffer, const PreparedIndexBuffer& prepared) {
 	if (prepared.buffer == nullptr) {
 		return;
 	}
-	vk_buffer.bindIndexBuffer(prepared.buffer, prepared.offset, prepared.type);
+	buffer.BindIndexBuffer(prepared.buffer, prepared.offset, prepared.type);
 }
 
 static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo& draw,
@@ -988,6 +1576,7 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	if (!buffer.GetRegisters().GetRenderControl().copy_depth_to_color) {
 		return false;
 	}
+	InvalidateCachedTargets();
 	auto& ucfg = buffer.GetUserConfig();
 	const auto& hw = buffer.GetRegisters();
 	auto&       depth = m_targets.depth;
@@ -1096,12 +1685,42 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	std::array<PreparedBindings*, 4> descriptor_stages {};
 	uint32_t                         stage_count = 0;
 	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
+		bindings.vertex[i].skip_buffer_rebind = false;
 		PrepareBindings(state.vertex_info[i].stage, bindings.vertex[i]);
 		descriptor_stages[stage_count++] = &bindings.vertex[i];
 	}
 	if (state.ps_active) {
-		PrepareBindings(state.ps_input_info.stage, bindings.pixel);
+		const auto resolve_epoch = m_context.GetResolveCache().Epoch();
+		const bool ps_bindings_reused =
+		    state.ps_unchanged && !m_lod_stats &&
+		    m_last_ps_bindings_epoch == resolve_epoch &&
+		    m_last_ps_bindings_module == state.ps_input_info.stage.module;
+		if (ps_bindings_reused) {
+			bindings.pixel.runtime = &state.ps_input_info.stage;
+			for (const auto& img: bindings.pixel.images) {
+				BindImage(img.image_id, img.desc.type == TextureCache::BindingType::Storage);
+			}
+			auto&      stream      = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+			const auto draw_window = m_context.GetBufferCache().DrawWindow();
+			const auto tick        = m_context.GetCommandScheduler().CurrentTick();
+			const auto unmap_epoch = m_context.UnmapEpoch();
+			bindings.pixel.skip_buffer_rebind =
+			    bindings.pixel.cached_buffers_readonly &&
+			    bindings.pixel.cached_buffers_window == draw_window &&
+			    bindings.pixel.cached_buffers_tick == tick &&
+			    bindings.pixel.cached_buffers_unmap_epoch == unmap_epoch &&
+			    stream.Position() - bindings.pixel.cached_buffers_stream_pos <= stream.Size() / 8;
+		} else {
+			bindings.pixel.skip_buffer_rebind = false;
+			PrepareBindings(state.ps_input_info.stage, bindings.pixel);
+			m_last_ps_bindings_epoch  = resolve_epoch;
+			m_last_ps_bindings_module = state.ps_input_info.stage.module;
+		}
 		descriptor_stages[stage_count++] = &bindings.pixel;
+	} else {
+		bindings.pixel.skip_buffer_rebind = false;
+		m_last_ps_bindings_epoch          = 0;
+		m_last_ps_bindings_module         = nullptr;
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, m_targets);
@@ -1110,7 +1729,37 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	vk::DeviceAddress     mesh_indices = 0;
 	if (!mesh_active) {
 		AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
-		index_binding = PrepareIndexBuffer(buffer, index_source);
+		if (index_source.host_data == nullptr && index_source.size != 0) {
+			auto&      stream      = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+			const auto draw_window = m_context.GetBufferCache().DrawWindow();
+			const auto tick        = m_context.GetCommandScheduler().CurrentTick();
+			const auto unmap_epoch = m_context.UnmapEpoch();
+			if (m_cached_ib.buffer != nullptr &&
+			    m_cached_ib.address == index_source.address &&
+			    m_cached_ib.size == index_source.size &&
+			    m_cached_ib.guest_element_size == index_source.guest_element_size &&
+			    m_cached_ib.draw_window == draw_window && m_cached_ib.tick == tick &&
+			    m_cached_ib.unmap_epoch == unmap_epoch &&
+			    (!m_cached_ib.is_stream ||
+			     stream.Position() - m_cached_ib.stream_pos <= stream.Size() / 8)) {
+				index_binding = {m_cached_ib.buffer, m_cached_ib.offset, m_cached_ib.type};
+			} else {
+				index_binding                  = PrepareIndexBuffer(buffer, index_source);
+				m_cached_ib.address            = index_source.address;
+				m_cached_ib.size               = index_source.size;
+				m_cached_ib.guest_element_size = index_source.guest_element_size;
+				m_cached_ib.draw_window        = draw_window;
+				m_cached_ib.tick               = tick;
+				m_cached_ib.unmap_epoch        = unmap_epoch;
+				m_cached_ib.stream_pos         = stream.Position();
+				m_cached_ib.is_stream          = (index_binding.buffer == stream.Handle());
+				m_cached_ib.buffer             = index_binding.buffer;
+				m_cached_ib.offset             = index_binding.offset;
+				m_cached_ib.type               = index_binding.type;
+			}
+		} else {
+			index_binding = PrepareIndexBuffer(buffer, index_source);
+		}
 	} else if (draw.indexed) {
 		const auto [indices, offset] =
 		    m_context.GetBufferCache().ObtainBuffer(index_begin, index_end - index_begin, false);
@@ -1155,7 +1804,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
 	if (!mesh_active) {
-		CommitIndexBuffer(vk_buffer, index_binding);
+		CommitIndexBuffer(buffer, index_binding);
 	}
 	using ShaderRecompiler::IR::PushData;
 	if (mesh_active) {
@@ -1206,7 +1855,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		ShaderWriteHazardBarrier(vk_buffer, shader_write_stages);
 	}
 	buffer.BeginRendering(rendering);
-	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
+	buffer.BindGraphicsPipeline(pipeline.pipeline);
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
 	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
 	if (mesh_task) {
@@ -1225,6 +1874,12 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	occlusion_queries.End(vk_buffer, occlusion_query);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
+	if (g_draw_reuse_telemetry_enabled) {
+		g_draw_reuse_telemetry.RecordDraw(buffer, draw, state, m_targets, rendering, pipeline,
+		                                  bindings.vertex[0], bindings.pixel, vertex_bindings,
+		                                  index_binding, mesh_active,
+		                                  emit.indirect.address != 0);
+	}
 
 	if (shader_write_stages) {
 		buffer.EndRendering();
@@ -1440,6 +2095,7 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 	if (hw.GetColorControl().mode != 3) {
 		return false;
 	}
+	InvalidateCachedTargets();
 
 	const auto& src_rt = hw.GetRenderTarget(0);
 	const auto& dst_rt = hw.GetRenderTarget(1);

@@ -19,7 +19,8 @@ public:
 	explicit ResolveCache(RenderContext& context) noexcept: m_context(context) {}
 
 	// The image set, a stencil plane record or the surface metadata changed.
-	void Invalidate() noexcept { m_epoch++; }
+	void                   Invalidate() noexcept { m_epoch++; }
+	[[nodiscard]] uint64_t Epoch() const noexcept { return m_epoch; }
 	// The stamp of a FindImage whose first loop matched `found` among `candidates` images.
 	[[nodiscard]] ResolveStamp Stamp(const ImageInfo& info, size_t candidates, ImageId found) const;
 	// Whether FindImage, given the same inputs, would find `id` again; if so, accesses it as

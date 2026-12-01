@@ -1962,13 +1962,18 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
+	bool             touched = false;
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
 		if (image.info.data.address != address) {
 			return;
 		}
 		image.ClearGpuModified();
 		image.MarkBufferModified();
+		touched = true;
 	});
+	if (touched) {
+		m_invalidate_epoch.fetch_add(1, std::memory_order_relaxed);
+	}
 }
 
 bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size) {
@@ -2045,6 +2050,9 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	Common::SmallVector<ImageId, 8> image_ids;
 	ForEachImageInRegion(page_begin, page_end - page_begin,
 	                     [&](ImageId id, Image&) { image_ids.push_back(id); });
+	if (image_ids.size() != 0) {
+		m_invalidate_epoch.fetch_add(1, std::memory_order_relaxed);
+	}
 	for (const auto id: image_ids) {
 		auto& owner = m_slot_images[id];
 		if (owner.Overlaps(address, size)) {

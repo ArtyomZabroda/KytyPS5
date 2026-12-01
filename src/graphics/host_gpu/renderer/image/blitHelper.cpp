@@ -187,6 +187,7 @@ void BlitHelper::ReinterpretColorAsMsDepth(Image& source, Image& destination) {
 	command.endRendering();
 	// The helper pipeline has static state that invalidates the guest draw's dynamic state.
 	m_scheduler.GetDynamicState().Invalidate();
+	m_scheduler.Current().InvalidateGraphicsPipeline();
 }
 
 } // namespace Libs::Graphics

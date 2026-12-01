@@ -21,6 +21,8 @@ CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
 
 void CommandBuffer::Begin() {
 	EXIT_IF(m_rendering || IsInvalid());
+	m_bound_graphics_pipeline = nullptr;
+	m_bound_index_buffer      = nullptr;
 	auto buffer = Handle();
 
 	vk::CommandBufferBeginInfo begin_info {};

@@ -13,6 +13,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
+#include "graphics/shader/shaderCompiler.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -28,6 +29,11 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+namespace HW {
+class Context;
+class Shader;
+} // namespace HW
 
 struct GraphicContext;
 struct ShaderParams;
@@ -140,6 +146,7 @@ struct DrawRenderState {
 	vk::PrimitiveTopology                topology = vk::PrimitiveTopology::ePointList;
 	bool                                 primitive_restart_enable = false;
 	bool                                 ps_active                = false;
+	bool                                 ps_unchanged             = false;
 	std::array<ShaderVertexInputInfo, 3> vertex_info;
 	ShaderPixelInputInfo                 ps_input_info;
 	// Input: the user-data slots a GPU-read indirect draw patches.
@@ -262,9 +269,55 @@ private:
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
 
+	struct LastPsCache {
+		const HW::Context*                     ctx                 = nullptr;
+		const HW::Shader*                      sh                  = nullptr;
+		uint64_t                               ps_prog_gen         = 0;
+		uint64_t                               ps_context_gen      = 0;
+		uint64_t                               ps_udata_gen        = 0;
+		uint64_t                               prim_gen            = 0;
+		uint64_t                               draw_window         = 0;
+		uint64_t                               host_epoch          = 0;
+		bool                                   mesh_active         = false;
+		bool                                   tess_active         = false;
+		bool                                   object_primitive_id = false;
+		uint32_t                               color_output_mask   = 0;
+		uint32_t                               mrt_mask            = 0;
+		ShaderRecompiler::IR::PushData::Window push_window {};
+		ShaderParams                           pixel_params {};
+		ShaderPixelInputInfo                   pixel_info {};
+		Program*                               program      = nullptr;
+		size_t                                 module_index = 0;
+	};
+	LastPsCache m_last_ps;
+
+	struct LastVsCache {
+		ProgramKey key;
+		Program*   program = nullptr;
+	};
+	LastVsCache m_last_vs;
+
+	struct LastGfxPipelineCache {
+		const HW::Context*       ctx                    = nullptr;
+		uint64_t                 pipeline_static_gen    = 0;
+		uint64_t                 rt_gen                 = 0;
+		uint64_t                 prim_gen               = 0;
+		std::array<uint64_t, 4>  stage_ids {};
+		vk::PrimitiveTopology    topology               = vk::PrimitiveTopology::ePointList;
+		bool                     primitive_restart_enable = false;
+		bool                     ps_active              = false;
+		uint32_t                 mrt_mask               = 0;
+		ShaderAlphaBlendSource   alpha_blend_source     = ShaderAlphaBlendSource::None;
+		PipelineVertexInputState vertex_input {};
+		Pipeline*                pipeline               = nullptr;
+	};
+	LastGfxPipelineCache m_last_gfx;
+
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
-	                               ShaderRecompiler::IR::PushData::Window& push_data);
+	                               ShaderRecompiler::IR::PushData::Window& push_data,
+	                               Program** out_program = nullptr,
+	                               size_t*   out_module_index = nullptr);
 	ShaderModule& CompileModule(Program& program, const ProgramKey& key,
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,

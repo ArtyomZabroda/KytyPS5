@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
+#include "common/perfettoTrace.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -1090,6 +1091,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 }
 
 void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_arg) {
+	KYTY_TRACE_RENDERING_INSTANT("GpuFrameFlip");
 	if (graphics_debug_dump_enabled()) {
 		LOGF("CommandProcessor::Flip()\n");
 	}
@@ -1106,6 +1108,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
+	KYTY_TRACE_RENDERING_INSTANT("GpuFrameFlip");
 	auto& command = CurrentBuffer();
 	EXIT_NOT_IMPLEMENTED(m_renderer.GetVideoOut() == nullptr);
 	m_renderer.GetVideoOut()->PrepareFlip(request_id, command);

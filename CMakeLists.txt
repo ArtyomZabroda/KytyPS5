@@ -186,6 +186,7 @@ if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0.0)
 endif()
 
 option(KYTY_BUILD_LAUNCHER "Build Qt launcher" ON)
+option(KYTY_ENABLE_PERFETTO "Enable Perfetto SDK tracing on Linux" OFF)
 
 config_compiler_and_linker()
 
@@ -985,6 +986,10 @@ endif()
 
 add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" ${kyty_emulator_src})
 configure_macos_guest_address_space(kyty_emulator)
+if(KYTY_ENABLE_PERFETTO)
+	# Perfetto uses the ELF build ID to match sampled addresses to debug symbols.
+	target_link_options(kyty_emulator PRIVATE "-Wl,--build-id")
+endif()
 
 set(KYTY_TROPHY_UNLOCK_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-unlock.wav")
 add_custom_target(kyty_trophy_sound

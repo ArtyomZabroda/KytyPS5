@@ -6,17 +6,20 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 
 #include <array>
+#include <bit>
 
 namespace Libs::Graphics::HW {
 
 struct ColorBase {
 	uint64_t addr = 0;
+	bool operator==(const ColorBase&) const = default;
 };
 
 struct ColorView {
 	uint32_t base_array_slice_index = 0;
 	uint32_t last_array_slice_index = 0;
 	uint32_t current_mip_level      = 0;
+	bool operator==(const ColorView&) const = default;
 };
 
 struct ColorInfo {
@@ -31,18 +34,21 @@ struct ColorInfo {
 	Prospero::ChannelLayout format                         = Prospero::ChannelLayout::kInvalid;
 	Prospero::ChannelType   channel_type                   = Prospero::ChannelType::kUNorm;
 	Prospero::ChannelOrder  channel_order                  = Prospero::ChannelOrder::kStandard;
+	bool operator==(const ColorInfo&) const = default;
 };
 
 struct ColorAttrib {
 	bool     force_dest_alpha_to_one = false;
 	uint32_t num_samples             = 0;
 	uint32_t num_fragments           = 0;
+	bool operator==(const ColorAttrib&) const = default;
 };
 
 struct ColorAttrib2 {
 	uint32_t height         = 0;
 	uint32_t width          = 0;
 	uint32_t num_mip_levels = 0;
+	bool operator==(const ColorAttrib2&) const = default;
 };
 
 struct ColorAttrib3 {
@@ -51,6 +57,7 @@ struct ColorAttrib3 {
 	uint32_t           dimension                    = 0;
 	bool               metadata_pipe_aligned        = false;
 	bool               write_vrs_rate_hint_to_cmask = false;
+	bool operator==(const ColorAttrib3&) const = default;
 };
 
 struct ColorDccControl {
@@ -63,26 +70,32 @@ struct ColorDccControl {
 	bool                 overwrite_combiner_disable     = false;
 	IndependentBlockSize independent_block_size         = IndependentBlockSize::Disabled;
 	bool                 data_write_on_dcc_clear_to_reg = false;
+	bool operator==(const ColorDccControl&) const = default;
 };
 
 struct ColorCmask {
 	uint64_t addr = 0;
+	bool operator==(const ColorCmask&) const = default;
 };
 
 struct ColorFmask {
 	uint64_t addr = 0;
+	bool operator==(const ColorFmask&) const = default;
 };
 
 struct ColorClearWord0 {
 	uint32_t word0 = 0;
+	bool operator==(const ColorClearWord0&) const = default;
 };
 
 struct ColorClearWord1 {
 	uint32_t word1 = 0;
+	bool operator==(const ColorClearWord1&) const = default;
 };
 
 struct ColorDccAddr {
 	uint64_t addr = 0;
+	bool operator==(const ColorDccAddr&) const = default;
 };
 
 struct RenderTarget {
@@ -110,6 +123,8 @@ struct DepthZInfo {
 	bool                   expclear_enabled   = false;
 	bool                   partially_resident = false;
 	uint8_t                max_mip_level      = 0;
+
+	bool operator==(const DepthZInfo&) const = default;
 
 	[[nodiscard]] static DepthZInfo Decode(uint32_t value) {
 		DepthZInfo info;
@@ -143,6 +158,8 @@ struct DepthStencilInfo {
 	bool htile_stencil_disabled = true;
 	bool partially_resident     = false;
 
+	bool operator==(const DepthStencilInfo&) const = default;
+
 	[[nodiscard]] static DepthStencilInfo Decode(uint32_t value) {
 		DepthStencilInfo info;
 		info.format                = static_cast<Prospero::StencilFormat>(value & 0x1u);
@@ -169,12 +186,14 @@ struct DepthDepthView {
 	uint8_t  current_mip_level     = 0;
 	bool     depth_write_disable   = false;
 	bool     stencil_write_disable = false;
+	bool operator==(const DepthDepthView&) const = default;
 };
 
 struct DepthDepthSizeXY {
 	uint16_t x_max = 0;
 	uint16_t y_max = 0;
 	bool     valid = false;
+	bool operator==(const DepthDepthSizeXY&) const = default;
 };
 
 struct DepthRenderTarget {
@@ -189,6 +208,7 @@ struct DepthRenderTarget {
 	uint64_t stencil_write_base_addr = 0;
 	uint64_t htile_data_base_addr    = 0;
 	uint8_t  shading_rate_encoding   = 0;
+	bool operator==(const DepthRenderTarget&) const = default;
 };
 
 struct RenderControl {
@@ -201,6 +221,7 @@ struct RenderControl {
 	bool    copy_stencil_to_color    = false;
 	bool    copy_centroid            = false;
 	uint8_t copy_sample              = 0;
+	bool operator==(const RenderControl&) const = default;
 };
 
 struct DepthRenderOverride {
@@ -208,6 +229,7 @@ struct DepthRenderOverride {
 	bool force_z_dirty       = false;
 	bool force_stencil_valid = false;
 	bool force_stencil_dirty = false;
+	bool operator==(const DepthRenderOverride&) const = default;
 };
 
 struct ClipControl {
@@ -224,6 +246,7 @@ struct ClipControl {
 	bool    linear_attribute_clip_enable        = false;
 	bool    force_viewport_index_from_vs_enable = false;
 
+	bool operator==(const ClipControl&) const = default;
 	[[nodiscard]] bool IsZClipEnabled() const { return !min_z_clip_disable && !max_z_clip_disable; }
 };
 
@@ -236,6 +259,7 @@ struct DepthControl {
 	bool    backface_enable     = false;
 	uint8_t stencilfunc         = 0;
 	uint8_t stencilfunc_bf      = 0;
+	bool operator==(const DepthControl&) const = default;
 };
 
 struct StencilControl {
@@ -245,6 +269,7 @@ struct StencilControl {
 	uint8_t stencil_fail_bf  = 0;
 	uint8_t stencil_zpass_bf = 0;
 	uint8_t stencil_zfail_bf = 0;
+	bool operator==(const StencilControl&) const = default;
 };
 
 struct StencilMask {
@@ -256,6 +281,7 @@ struct StencilMask {
 	uint8_t stencil_mask_bf      = 0;
 	uint8_t stencil_writemask_bf = 0;
 	uint8_t stencil_opval_bf     = 0;
+	bool operator==(const StencilMask&) const = default;
 };
 
 struct ModeControl {
@@ -270,6 +296,7 @@ struct ModeControl {
 	bool    vtx_window_offset_enable = false;
 	bool    provoking_vtx_last       = false;
 	bool    persp_corr_dis           = false;
+	bool operator==(const ModeControl&) const = default;
 };
 
 struct PolyOffset {
@@ -291,6 +318,7 @@ struct BlendControl {
 	uint8_t alpha_destblend      = 0;
 	bool    separate_alpha_blend = true;
 	bool    enable               = false;
+	bool operator==(const BlendControl&) const = default;
 };
 
 struct BlendColor {
@@ -314,6 +342,7 @@ struct EqaaControl {
 struct ColorControl {
 	uint8_t mode = 1;
 	uint8_t op   = 0xCC;
+	bool operator==(const ColorControl&) const = default;
 };
 
 struct ScanModeControl {
@@ -336,6 +365,7 @@ struct DepthShaderControl {
 	bool    shader_execute_on_noop    = false;
 	bool    alpha_to_mask_disable     = false;
 	bool    depth_before_shader       = false;
+	bool operator==(const DepthShaderControl&) const = default;
 };
 
 struct AaConfig {
@@ -343,6 +373,7 @@ struct AaConfig {
 	bool    aa_mask_centroid_dtmn = false;
 	uint8_t max_sample_dist       = 0;
 	uint8_t msaa_exposed_samples  = 0;
+	bool operator==(const AaConfig&) const = default;
 };
 
 struct Viewport {
@@ -405,6 +436,7 @@ struct HsShaderResource1 {
 	bool    threadgroup_configuration = false;
 	uint8_t ls_vgpr_component_count   = 0;
 	bool    fp16_overflow             = false;
+	bool operator==(const HsShaderResource1&) const = default;
 };
 
 struct HsShaderResource2 {
@@ -412,6 +444,7 @@ struct HsShaderResource2 {
 	uint8_t  user_sgpr    = 0;
 	uint16_t lds_size     = 0;
 	uint8_t  shared_vgprs = 0;
+	bool operator==(const HsShaderResource2&) const = default;
 };
 
 struct PsShaderResource1 {
@@ -424,6 +457,7 @@ struct PsShaderResource1 {
 	bool    cu_group_disable         = false;
 	bool    require_forward_progress = false;
 	bool    fp16_overflow            = false;
+	bool operator==(const PsShaderResource1&) const = default;
 };
 
 struct PsShaderResource2 {
@@ -433,6 +467,7 @@ struct PsShaderResource2 {
 	uint8_t extra_lds_size         = 0;
 	uint8_t raster_ordered_shading = 0;
 	uint8_t shared_vgprs           = 0;
+	bool operator==(const PsShaderResource2&) const = default;
 };
 
 struct PsStageRegisters {
@@ -495,6 +530,7 @@ struct GsShaderResource1 {
 	bool    threadgroup_configuration = false;
 	uint8_t gs_vgpr_component_count   = 0;
 	bool    fp16_overflow             = false;
+	bool operator==(const GsShaderResource1&) const = default;
 };
 
 struct GsShaderResource2 {
@@ -504,6 +540,7 @@ struct GsShaderResource2 {
 	bool    offchip_lds             = false;
 	uint8_t lds_size                = 0;
 	uint8_t shared_vgprs            = 0;
+	bool operator==(const GsShaderResource2&) const = default;
 };
 
 struct GsStageRegisters {
@@ -572,12 +609,14 @@ struct ComputeShaderInfo {
 struct GeControl {
 	uint16_t primitive_group_size = 0;
 	uint16_t vertex_group_size    = 0;
+	bool operator==(const GeControl&) const = default;
 };
 
 struct GeUserVgprEn {
 	bool vgpr1 = false;
 	bool vgpr2 = false;
 	bool vgpr3 = false;
+	bool operator==(const GeUserVgprEn&) const = default;
 };
 
 class Context {
@@ -587,78 +626,171 @@ public:
 
 	KYTY_CLASS_DEFAULT_COPY(Context);
 
-	void Reset() { *this = Context(); }
+	void Reset() {
+		const auto next_rt_gen              = m_rt_gen + 1;
+		const auto next_ps_context_gen      = m_ps_context_gen + 1;
+		const auto next_pipeline_static_gen = m_pipeline_static_gen + 1;
+		*this                               = Context();
+		m_rt_gen                            = next_rt_gen;
+		m_ps_context_gen                    = next_ps_context_gen;
+		m_pipeline_static_gen               = next_pipeline_static_gen;
+	}
 
-	void SetColorBase(uint32_t slot, const ColorBase& base) { m_render_targets[slot].base = base; }
-	void SetColorView(uint32_t slot, const ColorView& view) { m_render_targets[slot].view = view; }
-	void SetColorInfo(uint32_t slot, const ColorInfo& info) { m_render_targets[slot].info = info; }
+	[[nodiscard]] uint64_t RtGen() const noexcept { return m_rt_gen; }
+	[[nodiscard]] uint64_t PsContextGen() const noexcept { return m_ps_context_gen; }
+	[[nodiscard]] uint64_t PipelineStaticGen() const noexcept { return m_pipeline_static_gen; }
+
+	void SetColorBase(uint32_t slot, const ColorBase& base) {
+		if (m_render_targets[slot].base == base) return;
+		m_render_targets[slot].base = base;
+		m_rt_gen++;
+		m_ps_context_gen++;
+	}
+	void SetColorView(uint32_t slot, const ColorView& view) {
+		if (m_render_targets[slot].view == view) return;
+		m_render_targets[slot].view = view;
+		m_rt_gen++;
+	}
+	void SetColorInfo(uint32_t slot, const ColorInfo& info) {
+		if (m_render_targets[slot].info == info) return;
+		m_render_targets[slot].info = info;
+		m_rt_gen++;
+		m_ps_context_gen++;
+		m_pipeline_static_gen++;
+	}
 	void SetColorAttrib(uint32_t slot, const ColorAttrib& attrib) {
+		if (m_render_targets[slot].attrib == attrib) return;
 		m_render_targets[slot].attrib = attrib;
+		m_rt_gen++;
 	}
 	void SetColorAttrib2(uint32_t slot, const ColorAttrib2& attrib2) {
+		if (m_render_targets[slot].attrib2 == attrib2) return;
 		m_render_targets[slot].attrib2 = attrib2;
+		m_rt_gen++;
 	}
 	void SetColorAttrib3(uint32_t slot, const ColorAttrib3& attrib3) {
+		if (m_render_targets[slot].attrib3 == attrib3) return;
 		m_render_targets[slot].attrib3 = attrib3;
+		m_rt_gen++;
 	}
 	void SetColorDccControl(uint32_t slot, const ColorDccControl& dcc) {
+		if (m_render_targets[slot].dcc == dcc) return;
 		m_render_targets[slot].dcc = dcc;
+		m_rt_gen++;
 	}
 	void SetColorCmask(uint32_t slot, const ColorCmask& cmask) {
+		if (m_render_targets[slot].cmask == cmask) return;
 		m_render_targets[slot].cmask = cmask;
+		m_rt_gen++;
 	}
 	void SetColorFmask(uint32_t slot, const ColorFmask& fmask) {
+		if (m_render_targets[slot].fmask == fmask) return;
 		m_render_targets[slot].fmask = fmask;
+		m_rt_gen++;
 	}
 	void SetColorClearWord0(uint32_t slot, const ColorClearWord0& clear_word0) {
+		if (m_render_targets[slot].clear_word0 == clear_word0) return;
 		m_render_targets[slot].clear_word0 = clear_word0;
+		m_rt_gen++;
 	}
 	void SetColorClearWord1(uint32_t slot, const ColorClearWord1& clear_word1) {
+		if (m_render_targets[slot].clear_word1 == clear_word1) return;
 		m_render_targets[slot].clear_word1 = clear_word1;
+		m_rt_gen++;
 	}
 	void SetColorDccAddr(uint32_t slot, const ColorDccAddr& dcc_addr) {
+		if (m_render_targets[slot].dcc_addr == dcc_addr) return;
 		m_render_targets[slot].dcc_addr = dcc_addr;
+		m_rt_gen++;
 	}
 	[[nodiscard]] const RenderTarget& GetRenderTarget(uint32_t slot) const {
 		return m_render_targets[slot];
 	}
 
 	void SetBlendControl(uint32_t slot, const BlendControl& control) {
+		if (m_blend_control[slot] == control) return;
 		m_blend_control[slot] = control;
+		m_ps_context_gen++;
+		m_pipeline_static_gen++;
 	}
 	[[nodiscard]] const BlendControl& GetBlendControl(uint32_t slot) const {
 		return m_blend_control[slot];
 	}
 
-	void                   SetRenderTargetMask(uint32_t mask) { m_render_target_mask = mask; }
+	void SetRenderTargetMask(uint32_t mask) {
+		if (m_render_target_mask == mask) return;
+		m_render_target_mask = mask;
+		m_rt_gen++;
+		m_ps_context_gen++;
+		m_pipeline_static_gen++;
+	}
 	[[nodiscard]] uint32_t GetRenderTargetMask() const { return m_render_target_mask; }
 	[[nodiscard]] bool HasObjectPrimitiveIdOutput() const {
 		return (m_sh_regs.m_vgtDrawPayloadCntl & 1u) != 0 &&
 		       (m_render_target_mask & 0xf0000000u) != 0;
 	}
 
-	void                   SetShaderStages(uint32_t flags) { m_shader_stages = flags; }
+	void SetShaderStages(uint32_t flags) {
+		if (m_shader_stages == flags) return;
+		m_shader_stages = flags;
+		m_ps_context_gen++;
+		m_pipeline_static_gen++;
+	}
 	[[nodiscard]] uint32_t GetShaderStages() const { return m_shader_stages; }
 
-	void SetDepthRenderTarget(const DepthRenderTarget& target) { m_depth_render_target = target; }
+	void SetDepthRenderTarget(const DepthRenderTarget& target) {
+		if (m_depth_render_target == target) return;
+		m_depth_render_target = target;
+		m_rt_gen++;
+	}
 	[[nodiscard]] const DepthRenderTarget& GetDepthRenderTarget() const {
 		return m_depth_render_target;
 	}
-	void SetDepthZInfo(const DepthZInfo& info) { m_depth_render_target.z_info = info; }
+	void SetDepthZInfo(const DepthZInfo& info) {
+		if (m_depth_render_target.z_info == info) return;
+		m_depth_render_target.z_info = info;
+		m_rt_gen++;
+	}
 	void SetDepthStencilInfo(const DepthStencilInfo& info) {
+		if (m_depth_render_target.stencil_info == info) return;
 		m_depth_render_target.stencil_info = info;
+		m_rt_gen++;
 	}
-	void SetDepthZReadBase(uint64_t addr) { m_depth_render_target.z_read_base_addr = addr; }
+	void SetDepthZReadBase(uint64_t addr) {
+		if (m_depth_render_target.z_read_base_addr == addr) return;
+		m_depth_render_target.z_read_base_addr = addr;
+		m_rt_gen++;
+	}
 	void SetDepthStencilReadBase(uint64_t addr) {
+		if (m_depth_render_target.stencil_read_base_addr == addr) return;
 		m_depth_render_target.stencil_read_base_addr = addr;
+		m_rt_gen++;
 	}
-	void SetDepthZWriteBase(uint64_t addr) { m_depth_render_target.z_write_base_addr = addr; }
+	void SetDepthZWriteBase(uint64_t addr) {
+		if (m_depth_render_target.z_write_base_addr == addr) return;
+		m_depth_render_target.z_write_base_addr = addr;
+		m_rt_gen++;
+	}
 	void SetDepthStencilWriteBase(uint64_t addr) {
+		if (m_depth_render_target.stencil_write_base_addr == addr) return;
 		m_depth_render_target.stencil_write_base_addr = addr;
+		m_rt_gen++;
 	}
-	void SetDepthHTileDataBase(uint64_t addr) { m_depth_render_target.htile_data_base_addr = addr; }
-	void SetDepthDepthView(const DepthDepthView& view) { m_depth_render_target.depth_view = view; }
-	void SetDepthDepthSizeXY(const DepthDepthSizeXY& size) { m_depth_render_target.size = size; }
+	void SetDepthHTileDataBase(uint64_t addr) {
+		if (m_depth_render_target.htile_data_base_addr == addr) return;
+		m_depth_render_target.htile_data_base_addr = addr;
+		m_rt_gen++;
+	}
+	void SetDepthDepthView(const DepthDepthView& view) {
+		if (m_depth_render_target.depth_view == view) return;
+		m_depth_render_target.depth_view = view;
+		m_rt_gen++;
+	}
+	void SetDepthDepthSizeXY(const DepthDepthSizeXY& size) {
+		if (m_depth_render_target.size == size) return;
+		m_depth_render_target.size = size;
+		m_rt_gen++;
+	}
 
 	void SetViewportZMin(uint32_t viewport_id, float zmin) {
 		m_screen_viewport.viewports[viewport_id].zmin = zmin;
@@ -755,49 +887,97 @@ public:
 	[[nodiscard]] const BlendColor& GetBlendColor() const { return m_blend_color; }
 	void SetBlendColor(const BlendColor& color) { m_blend_color = color; }
 	[[nodiscard]] const ClipControl& GetClipControl() const { return m_clip_control; }
-	void SetClipControl(const ClipControl& control) { m_clip_control = control; }
+	void SetClipControl(const ClipControl& control) {
+		if (m_clip_control == control) return;
+		m_clip_control = control;
+		m_pipeline_static_gen++;
+	}
 	// PA_CL_UCP_0_X..PA_CL_UCP_5_W as raw float bits, four per plane.
 	[[nodiscard]] const std::array<uint32_t, 24>& GetUserClipPlanes() const {
 		return m_user_clip_planes;
 	}
 	void SetUserClipPlane(uint32_t index, uint32_t value) { m_user_clip_planes[index] = value; }
 	[[nodiscard]] const RenderControl& GetRenderControl() const { return m_render_control; }
-	void SetRenderControl(const RenderControl& control) { m_render_control = control; }
+	void SetRenderControl(const RenderControl& control) {
+		if (m_render_control == control) return;
+		m_render_control = control;
+		m_rt_gen++;
+	}
 	[[nodiscard]] const DepthRenderOverride& GetDepthRenderOverride() const {
 		return m_depth_render_override;
 	}
 	void SetDepthRenderOverride(const DepthRenderOverride& control) {
+		if (m_depth_render_override == control) return;
 		m_depth_render_override = control;
+		m_rt_gen++;
 	}
 	[[nodiscard]] const DepthControl& GetDepthControl() const { return m_depth_control; }
-	void SetDepthControl(const DepthControl& control) { m_depth_control = control; }
+	void SetDepthControl(const DepthControl& control) {
+		if (m_depth_control == control) return;
+		m_depth_control = control;
+		m_rt_gen++;
+	}
 	[[nodiscard]] const ModeControl& GetModeControl() const { return m_mode_control; }
-	void SetModeControl(const ModeControl& control) { m_mode_control = control; }
+	void SetModeControl(const ModeControl& control) {
+		if (m_mode_control == control) return;
+		m_mode_control = control;
+		m_ps_context_gen++;
+		m_pipeline_static_gen++;
+	}
 	[[nodiscard]] const PolyOffset& GetPolyOffset() const { return m_poly_offset; }
 	void SetPolyOffset(const PolyOffset& offset) { m_poly_offset = offset; }
 	[[nodiscard]] const EqaaControl& GetEqaaControl() const { return m_eqaa_control; }
 	void SetEqaaControl(const EqaaControl& control) { m_eqaa_control = control; }
 	[[nodiscard]] const StencilControl& GetStencilControl() const { return m_stencil_control; }
-	void SetStencilControl(const StencilControl& control) { m_stencil_control = control; }
+	void SetStencilControl(const StencilControl& control) {
+		if (m_stencil_control == control) return;
+		m_stencil_control = control;
+		m_rt_gen++;
+	}
 	[[nodiscard]] const StencilMask& GetStencilMask() const { return m_stencil_mask; }
-	void SetStencilMask(const StencilMask& mask) { m_stencil_mask = mask; }
+	void SetStencilMask(const StencilMask& mask) {
+		if (m_stencil_mask == mask) return;
+		m_stencil_mask = mask;
+		m_rt_gen++;
+	}
 	[[nodiscard]] const ColorControl& GetColorControl() const { return m_color_control; }
-	void SetColorControl(const ColorControl& control) { m_color_control = control; }
+	void SetColorControl(const ColorControl& control) {
+		if (m_color_control == control) return;
+		m_color_control = control;
+		m_rt_gen++;
+		m_ps_context_gen++;
+	}
 	[[nodiscard]] const ScanModeControl& GetScanModeControl() const { return m_scan_mode_control; }
 	void SetScanModeControl(const ScanModeControl& control) { m_scan_mode_control = control; }
 	[[nodiscard]] const AaSampleControl& GetAaSampleControl() const { return m_aa_sample_control; }
 	void SetAaSampleControl(const AaSampleControl& control) { m_aa_sample_control = control; }
 	[[nodiscard]] const AaConfig& GetAaConfig() const { return m_aa_config; }
-	void                          SetAaConfig(const AaConfig& config) { m_aa_config = config; }
+	void SetAaConfig(const AaConfig& config) {
+		if (m_aa_config == config) return;
+		m_aa_config = config;
+		m_rt_gen++;
+		m_pipeline_static_gen++;
+	}
 
 	[[nodiscard]] float GetDepthClearValue() const { return m_depth_clear_value; }
-	void                SetDepthClearValue(float clear_value) { m_depth_clear_value = clear_value; }
+	void SetDepthClearValue(float clear_value) {
+		if (std::bit_cast<uint32_t>(m_depth_clear_value) ==
+		    std::bit_cast<uint32_t>(clear_value)) {
+			return;
+		}
+		m_depth_clear_value = clear_value;
+		m_rt_gen++;
+	}
 	[[nodiscard]] float GetDepthBoundsMin() const { return m_depth_bounds_min; }
 	[[nodiscard]] float GetDepthBoundsMax() const { return m_depth_bounds_max; }
 	void                SetDepthBoundsMin(float value) { m_depth_bounds_min = value; }
 	void                SetDepthBoundsMax(float value) { m_depth_bounds_max = value; }
 	[[nodiscard]] uint8_t GetStencilClearValue() const { return m_stencil_clear_value; }
-	void SetStencilClearValue(uint8_t clear_value) { m_stencil_clear_value = clear_value; }
+	void SetStencilClearValue(uint8_t clear_value) {
+		if (m_stencil_clear_value == clear_value) return;
+		m_stencil_clear_value = clear_value;
+		m_rt_gen++;
+	}
 
 	[[nodiscard]] float    GetLineWidth() const { return m_line_width; }
 	void                   SetLineWidth(float width) { m_line_width = width; }
@@ -811,28 +991,72 @@ public:
 	void SetMaxOutputPerSubgroup(uint32_t value) { m_sh_regs.m_geMaxOutputPerSubgroup = value; }
 	void SetGsMaxVertOut(uint32_t value) { m_sh_regs.m_vgtGsMaxVertOut = value; }
 	void SetGsOutPrimType(uint32_t value) { m_sh_regs.m_vgtGsOutPrimType = value; }
-	void SetPrimitiveIdEnable(bool enable) { m_sh_regs.primitive_id_enable = enable; }
-	void SetDrawPayloadControl(uint32_t value) { m_sh_regs.m_vgtDrawPayloadCntl = value; }
-	void SetObjprimIdControl(uint32_t value) { m_sh_regs.m_paClObjprimIdCntl = value; }
+	void SetPrimitiveIdEnable(bool enable) {
+		if (m_sh_regs.primitive_id_enable == enable) return;
+		m_sh_regs.primitive_id_enable = enable;
+		m_ps_context_gen++;
+	}
+	void SetDrawPayloadControl(uint32_t value) {
+		if (m_sh_regs.m_vgtDrawPayloadCntl == value) return;
+		m_sh_regs.m_vgtDrawPayloadCntl = value;
+		m_ps_context_gen++;
+	}
+	void SetObjprimIdControl(uint32_t value) {
+		if (m_sh_regs.m_paClObjprimIdCntl == value) return;
+		m_sh_regs.m_paClObjprimIdCntl = value;
+		m_ps_context_gen++;
+	}
 	void SetLsHsConfig(uint32_t value) { m_sh_regs.m_vgtLsHsConfig = value; }
 	void SetTfParam(uint32_t value) { m_sh_regs.m_vgtTfParam = value; }
 
 	void SetPsInputSettings(uint32_t id, uint32_t value) {
+		if (m_sh_regs.ps_interpolator_settings[id] == value) return;
 		m_sh_regs.ps_interpolator_settings[id] = value;
+		m_ps_context_gen++;
 	}
 
 	void SetTargetOutputMode(uint32_t slot, uint8_t value) {
+		if (m_sh_regs.target_output_mode[slot] == value) return;
 		m_sh_regs.target_output_mode[slot] = value;
+		m_ps_context_gen++;
 	}
-	void SetPsInputEna(uint32_t value) { m_sh_regs.ps_input_ena = value; }
-	void SetPsInputAddr(uint32_t value) { m_sh_regs.ps_input_addr = value; }
-	void SetPsInControl(uint32_t value) { m_sh_regs.ps_in_control = value; }
-	void SetBarycCntl(uint32_t value) { m_sh_regs.baryc_cntl = value; }
-	void SetShaderMask(uint32_t value) { m_sh_regs.m_cbShaderMask = value; }
+	void SetPsInputEna(uint32_t value) {
+		if (m_sh_regs.ps_input_ena == value) return;
+		m_sh_regs.ps_input_ena = value;
+		m_ps_context_gen++;
+	}
+	void SetPsInputAddr(uint32_t value) {
+		if (m_sh_regs.ps_input_addr == value) return;
+		m_sh_regs.ps_input_addr = value;
+		m_ps_context_gen++;
+	}
+	void SetPsInControl(uint32_t value) {
+		if (m_sh_regs.ps_in_control == value) return;
+		m_sh_regs.ps_in_control = value;
+		m_ps_context_gen++;
+	}
+	void SetBarycCntl(uint32_t value) {
+		if (m_sh_regs.baryc_cntl == value) return;
+		m_sh_regs.baryc_cntl = value;
+		m_ps_context_gen++;
+	}
+	void SetShaderMask(uint32_t value) {
+		if (m_sh_regs.m_cbShaderMask == value) return;
+		m_sh_regs.m_cbShaderMask = value;
+		m_ps_context_gen++;
+	}
 	void SetDepthShaderControl(const DepthShaderControl& value) {
+		if (m_sh_regs.db_shader_control == value) return;
 		m_sh_regs.db_shader_control = value;
+		m_ps_context_gen++;
+		m_pipeline_static_gen++;
 	}
-	void SetAlphaToMaskEnable(bool value) { m_sh_regs.alpha_to_mask_enable = value; }
+	void SetAlphaToMaskEnable(bool value) {
+		if (m_sh_regs.alpha_to_mask_enable == value) return;
+		m_sh_regs.alpha_to_mask_enable = value;
+		m_ps_context_gen++;
+		m_pipeline_static_gen++;
+	}
 
 private:
 	float    m_line_width            = 1.0f;
@@ -870,6 +1094,10 @@ private:
 	EqaaControl m_eqaa_control;
 
 	ShaderRegisters m_sh_regs;
+
+	uint64_t m_rt_gen              = 1;
+	uint64_t m_ps_context_gen      = 1;
+	uint64_t m_pipeline_static_gen = 1;
 };
 
 class UserConfig {
@@ -879,21 +1107,43 @@ public:
 
 	KYTY_CLASS_DEFAULT_COPY(UserConfig);
 
-	void Reset() { *this = UserConfig(); }
+	void Reset() {
+		const auto next_prim_gen = m_prim_gen + 1;
+		*this                    = UserConfig();
+		m_prim_gen               = next_prim_gen;
+	}
 
-	void SetPrimitiveType(Prospero::PrimitiveType prim_type) { m_prim_type = prim_type; }
+	[[nodiscard]] uint64_t PrimGen() const noexcept { return m_prim_gen; }
+
+	void SetPrimitiveType(Prospero::PrimitiveType prim_type) {
+		if (m_prim_type == prim_type) return;
+		m_prim_type = prim_type;
+		m_prim_gen++;
+	}
 	[[nodiscard]] Prospero::PrimitiveType GetPrimType() const { return m_prim_type; }
 	void                   SetIndexOffset(uint32_t index_offset) { m_index_offset = index_offset; }
 	[[nodiscard]] uint32_t GetIndexOffset() const { return m_index_offset; }
 	void                   SetObjectId(uint32_t object_id) { m_object_id = object_id; }
 	[[nodiscard]] uint32_t GetObjectId() const { return m_object_id; }
-	void SetPrimitiveResetControl(uint32_t control) { m_primitive_reset_control = control; }
+	void SetPrimitiveResetControl(uint32_t control) {
+		if (m_primitive_reset_control == control) return;
+		m_primitive_reset_control = control;
+		m_prim_gen++;
+	}
 	[[nodiscard]] uint32_t GetPrimitiveResetControl() const { return m_primitive_reset_control; }
 
 	[[nodiscard]] const GeControl& GetGeControl() const { return m_ge_cntl; }
-	void                           SetGeControl(const GeControl& control) { m_ge_cntl = control; }
+	void SetGeControl(const GeControl& control) {
+		if (m_ge_cntl == control) return;
+		m_ge_cntl = control;
+		m_prim_gen++;
+	}
 	[[nodiscard]] const GeUserVgprEn& GetGeUserVgprEn() const { return m_ge_user_vgpr_en; }
-	void SetGeUserVgprEn(const GeUserVgprEn& en) { m_ge_user_vgpr_en = en; }
+	void SetGeUserVgprEn(const GeUserVgprEn& en) {
+		if (m_ge_user_vgpr_en == en) return;
+		m_ge_user_vgpr_en = en;
+		m_prim_gen++;
+	}
 
 private:
 	Prospero::PrimitiveType m_prim_type               = Prospero::PrimitiveType::kNone;
@@ -903,6 +1153,7 @@ private:
 
 	GeControl    m_ge_cntl;
 	GeUserVgprEn m_ge_user_vgpr_en;
+	uint64_t     m_prim_gen = 1;
 };
 
 class Shader {
@@ -912,49 +1163,137 @@ public:
 
 	KYTY_CLASS_DEFAULT_COPY(Shader);
 
-	void Reset() { *this = Shader(); }
+	void Reset() {
+		const auto next_ps_prog_gen  = m_ps_prog_gen + 1;
+		const auto next_ps_udata_gen = m_ps_udata_gen + 1;
+		const auto next_vs_prog_gen  = m_vs_prog_gen + 1;
+		const auto next_vs_udata_gen = m_vs_udata_gen + 1;
+		*this                        = Shader();
+		m_ps_prog_gen                = next_ps_prog_gen;
+		m_ps_udata_gen               = next_ps_udata_gen;
+		m_vs_prog_gen                = next_vs_prog_gen;
+		m_vs_udata_gen               = next_vs_udata_gen;
+	}
 
-	void SetEsShaderBase(uint64_t addr) { m_vs.es_regs.data_addr = addr; }
-	void SetLsShaderBase(uint64_t addr) { m_vs.ls_regs.data_addr = addr; }
-	void SetHsShaderBase(uint64_t addr) { m_vs.hs_regs.data_addr = addr; }
+	[[nodiscard]] uint64_t PsProgGen() const noexcept { return m_ps_prog_gen; }
+	[[nodiscard]] uint64_t PsUdataGen() const noexcept { return m_ps_udata_gen; }
+	[[nodiscard]] uint64_t VsProgGen() const noexcept { return m_vs_prog_gen; }
+	[[nodiscard]] uint64_t VsUdataGen() const noexcept { return m_vs_udata_gen; }
+
+	void SetEsShaderBase(uint64_t addr) {
+		if (m_vs.es_regs.data_addr == addr) return;
+		m_vs.es_regs.data_addr = addr;
+		m_vs_prog_gen++;
+	}
+	void SetLsShaderBase(uint64_t addr) {
+		if (m_vs.ls_regs.data_addr == addr) return;
+		m_vs.ls_regs.data_addr = addr;
+		m_vs_prog_gen++;
+	}
+	void SetHsShaderBase(uint64_t addr) {
+		if (m_vs.hs_regs.data_addr == addr) return;
+		m_vs.hs_regs.data_addr = addr;
+		m_vs_prog_gen++;
+	}
 	void SetHsUserDataAddress(uint32_t word, uint32_t value) {
-		SetUserDataAddressWord(m_vs.hs_regs.user_data_addr, word, value);
+		if (SetUserDataAddressWord(m_vs.hs_regs.user_data_addr, word, value)) {
+			m_vs_prog_gen++;
+		}
 	}
-	void SetHsShaderResource1(const HsShaderResource1& rsrc1) { m_vs.hs_regs.rsrc1 = rsrc1; }
-	void SetHsShaderResource2(const HsShaderResource2& rsrc2) { m_vs.hs_regs.rsrc2 = rsrc2; }
-	void SetGsShaderBase(uint64_t addr) { m_vs.gs_regs.data_addr = addr; }
+	void SetHsShaderResource1(const HsShaderResource1& rsrc1) {
+		if (m_vs.hs_regs.rsrc1 == rsrc1) return;
+		m_vs.hs_regs.rsrc1 = rsrc1;
+		m_vs_prog_gen++;
+	}
+	void SetHsShaderResource2(const HsShaderResource2& rsrc2) {
+		if (m_vs.hs_regs.rsrc2 == rsrc2) return;
+		m_vs.hs_regs.rsrc2 = rsrc2;
+		m_vs_prog_gen++;
+	}
+	void SetGsShaderBase(uint64_t addr) {
+		if (m_vs.gs_regs.data_addr == addr) return;
+		m_vs.gs_regs.data_addr = addr;
+		m_vs_prog_gen++;
+	}
 	void SetGsUserDataAddress(uint32_t word, uint32_t value) {
-		SetUserDataAddressWord(m_vs.gs_regs.user_data_addr, word, value);
+		if (SetUserDataAddressWord(m_vs.gs_regs.user_data_addr, word, value)) {
+			m_vs_prog_gen++;
+		}
 	}
-	void SetGsShaderResource1(const GsShaderResource1& rsrc1) { m_vs.gs_regs.rsrc1 = rsrc1; }
-	void SetGsShaderResource2(const GsShaderResource2& rsrc2) { m_vs.gs_regs.rsrc2 = rsrc2; }
+	void SetGsShaderResource1(const GsShaderResource1& rsrc1) {
+		if (m_vs.gs_regs.rsrc1 == rsrc1) return;
+		m_vs.gs_regs.rsrc1 = rsrc1;
+		m_vs_prog_gen++;
+	}
+	void SetGsShaderResource2(const GsShaderResource2& rsrc2) {
+		if (m_vs.gs_regs.rsrc2 == rsrc2) return;
+		m_vs.gs_regs.rsrc2 = rsrc2;
+		m_vs_prog_gen++;
+	}
 
-	void SetPsShaderBase(uint64_t addr) { m_ps.ps_regs.data_addr = addr; }
-	void SetPsShaderResource1(const PsShaderResource1& rsrc1) { m_ps.ps_regs.rsrc1 = rsrc1; }
-	void SetPsShaderResource2(const PsShaderResource2& rsrc2) { m_ps.ps_regs.rsrc2 = rsrc2; }
+	void SetPsShaderBase(uint64_t addr) {
+		if (m_ps.ps_regs.data_addr != addr) {
+			m_ps.ps_regs.data_addr = addr;
+			m_ps_prog_gen++;
+		}
+	}
+	void SetPsShaderResource1(const PsShaderResource1& rsrc1) {
+		if (m_ps.ps_regs.rsrc1 == rsrc1) return;
+		m_ps.ps_regs.rsrc1 = rsrc1;
+		m_ps_prog_gen++;
+	}
+	void SetPsShaderResource2(const PsShaderResource2& rsrc2) {
+		if (m_ps.ps_regs.rsrc2 == rsrc2) return;
+		m_ps.ps_regs.rsrc2 = rsrc2;
+		m_ps_prog_gen++;
+	}
 
 	void SetCsShader(const CsStageRegisters& cs_regs) { m_cs.cs_regs = cs_regs; }
 	void SetCsWaveSize(uint8_t wave_size) { m_cs.cs_regs.wave_size = wave_size; }
 
-	void SetPsUserSgpr(uint32_t id, uint32_t value) { m_ps.ps_user_sgpr.value[id] = value; }
+	void SetPsUserSgpr(uint32_t id, uint32_t value) {
+		if (m_ps.ps_user_sgpr.value[id] != value) {
+			m_ps.ps_user_sgpr.value[id] = value;
+			m_ps_udata_gen++;
+		}
+	}
 	void SetCsUserSgpr(uint32_t id, uint32_t value) { m_cs.cs_user_sgpr.value[id] = value; }
-	void SetHsUserSgpr(uint32_t id, uint32_t value) { m_vs.hs_user_sgpr.value[id] = value; }
-	void SetGsUserSgpr(uint32_t id, uint32_t value) { m_vs.gs_user_sgpr.value[id] = value; }
+	void SetHsUserSgpr(uint32_t id, uint32_t value) {
+		if (m_vs.hs_user_sgpr.value[id] != value) {
+			m_vs.hs_user_sgpr.value[id] = value;
+			m_vs_udata_gen++;
+		}
+	}
+	void SetGsUserSgpr(uint32_t id, uint32_t value) {
+		if (m_vs.gs_user_sgpr.value[id] != value) {
+			m_vs.gs_user_sgpr.value[id] = value;
+			m_vs_udata_gen++;
+		}
+	}
 
 	[[nodiscard]] const PixelShaderInfo&   GetPs() const { return m_ps; }
 	[[nodiscard]] const VertexShaderInfo&  GetVs() const { return m_vs; }
 	[[nodiscard]] const ComputeShaderInfo& GetCs() const { return m_cs; }
 
 private:
-	static void SetUserDataAddressWord(uint64_t& address, uint32_t word, uint32_t value) {
+	static bool SetUserDataAddressWord(uint64_t& address, uint32_t word, uint32_t value) {
 		const auto shift = word * 32u;
-		address = (address & ~(uint64_t {0xffffffffu} << shift)) |
-		          (static_cast<uint64_t>(value) << shift);
+		const auto next  = (address & ~(uint64_t {0xffffffffu} << shift)) |
+		                   (static_cast<uint64_t>(value) << shift);
+		if (next == address) {
+			return false;
+		}
+		address = next;
+		return true;
 	}
 
 	VertexShaderInfo  m_vs;
 	PixelShaderInfo   m_ps;
 	ComputeShaderInfo m_cs;
+	uint64_t          m_ps_prog_gen  = 1;
+	uint64_t          m_ps_udata_gen = 1;
+	uint64_t          m_vs_prog_gen  = 1;
+	uint64_t          m_vs_udata_gen = 1;
 };
 
 } // namespace Libs::Graphics::HW

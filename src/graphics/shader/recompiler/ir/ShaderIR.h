@@ -385,6 +385,8 @@ struct PushData {
 		uint32_t begin = 0;
 		uint32_t end   = DwordCount;
 
+		bool operator==(const Window&) const = default;
+
 		[[nodiscard]] constexpr uint32_t StartFor(uint32_t size, ShaderType stage) const {
 			if (size == 0 || size > end - begin) return NoStart;
 			return stage == ShaderType::Pixel ? end - size : begin;
