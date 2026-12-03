@@ -527,6 +527,13 @@ public:
 		if (!Owns(vaddr, size)) {
 			return false;
 		}
+		{
+			ScopedStripeLock<false> stripe_lock(m_protect_stripes, vaddr, size);
+			if (m_backing->IsBacked(vaddr, size)) {
+				m_backing->WriteBacking(vaddr, data, size);
+				return true;
+			}
+		}
 		std::shared_lock state(g_memory_state_mutex);
 		if (OverlapsPrivateUnlocked(vaddr, size)) {
 			return false;
@@ -575,11 +582,20 @@ public:
 	}
 
 	bool Protect(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
+		ScopedStripeLock<true> stripe_lock(m_protect_stripes, vaddr, size);
 		return ProtectMappedUnlocked(vaddr, size, mode);
 	}
 
 	// Tracker protections only read m_mapped; the page tracker orders them per page.
 	bool ProtectTransient(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+		{
+			ScopedStripeLock<false> stripe_lock(m_protect_stripes, vaddr, size);
+			if (m_backing->IsBacked(vaddr, size)) {
+				return VirtualMemory::Protect(vaddr, size, mode);
+			}
+		}
+#endif
 		std::shared_lock state(g_memory_state_mutex);
 		return ProtectMappedUnlocked(vaddr, size, mode);
 	}
@@ -601,6 +617,7 @@ public:
 		const auto host_mode = VirtualMemory::IsExecute(mode)
 		                           ? VirtualMemory::Mode::ExecuteReadWrite
 		                           : VirtualMemory::Mode::ReadWrite;
+		ScopedStripeLock<true> stripe_lock(m_protect_stripes, vaddr, size);
 		if (m_backing->MapFixed(vaddr, size, backing_offset, host_mode, failure_reason)) {
 			if (!replacing) {
 				AddMappedUnlocked(vaddr, size, MappingType::Backing);
@@ -617,7 +634,10 @@ public:
 		if (!ContainsMappedUnlocked(vaddr, size, MappingType::Backing)) {
 			return false;
 		}
-		m_backing->Unmap(vaddr, size);
+		{
+			ScopedStripeLock<true> stripe_lock(m_protect_stripes, vaddr, size);
+			m_backing->Unmap(vaddr, size);
+		}
 		RemoveMappedUnlocked(vaddr, size);
 		AddFreeUnlocked(vaddr, size);
 		return true;
@@ -1138,9 +1158,85 @@ private:
 #endif
 	}
 
-	std::map<uint64_t, uint64_t>               m_free;
-	std::map<uint64_t, MappedRegion>            m_mapped;
-	std::vector<std::pair<uint64_t, uint64_t>> m_owned;
-	uint64_t                                   m_granularity = 0x10000;
-	GuestBackingStore*                         m_backing     = nullptr;
+	static constexpr size_t   ProtectStripeCount = 256;
+	static constexpr uint64_t ProtectStripeShift = 20;
+
+	struct alignas(64) ProtectStripe {
+		std::shared_mutex mutex;
+	};
+
+	template <bool Exclusive>
+	class ScopedStripeLock {
+	public:
+		ScopedStripeLock(std::array<ProtectStripe, ProtectStripeCount>& stripes, uint64_t vaddr,
+		                 uint64_t size)
+		    : m_stripes(stripes) {
+			if (size == 0 || UINT64_MAX - vaddr < size) {
+				return;
+			}
+			const uint64_t first_block = vaddr >> ProtectStripeShift;
+			const uint64_t last_block  = (vaddr + size - 1u) >> ProtectStripeShift;
+			const uint64_t span        = last_block - first_block + 1u;
+			if (span >= ProtectStripeCount) {
+				m_r0_begin = 0;
+				m_r0_end   = ProtectStripeCount;
+			} else {
+				const size_t first = static_cast<size_t>(first_block & (ProtectStripeCount - 1u));
+				const size_t last  = static_cast<size_t>(last_block & (ProtectStripeCount - 1u));
+				if (first <= last) {
+					m_r0_begin = first;
+					m_r0_end   = last + 1u;
+				} else {
+					// Always lock in strictly ascending stripe index order.
+					m_r0_begin = 0;
+					m_r0_end   = last + 1u;
+					m_r1_begin = first;
+					m_r1_end   = ProtectStripeCount;
+				}
+			}
+			LockRange(m_r0_begin, m_r0_end);
+			LockRange(m_r1_begin, m_r1_end);
+		}
+
+		~ScopedStripeLock() {
+			UnlockRange(m_r1_begin, m_r1_end);
+			UnlockRange(m_r0_begin, m_r0_end);
+		}
+
+		KYTY_CLASS_NO_COPY(ScopedStripeLock);
+
+	private:
+		void LockRange(size_t begin, size_t end) {
+			for (size_t i = begin; i < end; ++i) {
+				if constexpr (Exclusive) {
+					m_stripes[i].mutex.lock();
+				} else {
+					m_stripes[i].mutex.lock_shared();
+				}
+			}
+		}
+
+		void UnlockRange(size_t begin, size_t end) {
+			for (size_t i = end; i > begin; --i) {
+				if constexpr (Exclusive) {
+					m_stripes[i - 1u].mutex.unlock();
+				} else {
+					m_stripes[i - 1u].mutex.unlock_shared();
+				}
+			}
+		}
+
+		std::array<ProtectStripe, ProtectStripeCount>& m_stripes;
+		size_t                                         m_r0_begin = 0;
+		size_t                                         m_r0_end   = 0;
+		size_t                                         m_r1_begin = 0;
+		size_t                                         m_r1_end   = 0;
+	};
+
+	std::map<uint64_t, uint64_t>                      m_free;
+	std::map<uint64_t, MappedRegion>                  m_mapped;
+	std::vector<std::pair<uint64_t, uint64_t>>        m_owned;
+	uint64_t                                          m_granularity = 0x10000;
+	GuestBackingStore*                                m_backing     = nullptr;
+	mutable std::array<ProtectStripe, ProtectStripeCount> m_protect_stripes {};
 };
