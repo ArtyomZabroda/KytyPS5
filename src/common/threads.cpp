@@ -4,6 +4,8 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono> // IWYU pragma: keep
+#include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <memory>
 #include <thread>
@@ -24,6 +26,10 @@ struct CoreReservation {
 // Threads inherit affinity, so the calling thread and every thread it starts later leave the core.
 static const CoreReservation& GetCoreReservation() {
 	static const auto reservation = []() -> CoreReservation {
+		const char* no_reserve = std::getenv("KYTY_NO_RESERVE_GPU_CORE");
+		if (no_reserve != nullptr && std::strcmp(no_reserve, "1") == 0) {
+			return {};
+		}
 		cpu_set_t allowed {};
 		if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
 			return {};
@@ -51,8 +57,8 @@ static const CoreReservation& GetCoreReservation() {
 			std::ifstream(path + "acpi_cppc/highest_perf") >> core.performance;
 			std::ifstream(path + "cpufreq/cpuinfo_max_freq") >> core.frequency;
 		}
-		// Leave the guest at least the seven cores a PS5 game expects for its own threads.
-		if (cores.size() < 8) {
+		// Reserve 1 core on 6+ core CPUs so Thread_Gpu/Thread_VkRecord are isolated from guest spin-waits.
+		if (cores.size() < 6) {
 			return {};
 		}
 		// The highest performance, then frequency, then the last core; core 0 serves interrupts.
