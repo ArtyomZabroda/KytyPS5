@@ -54,6 +54,7 @@ std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandSched
 
 void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source,
                                   uint64_t size) {
+	InvalidateReadOnlySyncCache();
 	auto* bytes = static_cast<const uint8_t*>(source);
 	while (size != 0) {
 		const auto chunk  = std::min(size, m_staging_buffer.Size());
@@ -62,7 +63,7 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 		const auto destination_offset = buffer.Offset(address);
 		EXIT_IF(destination_offset > buffer.Size() || chunk > buffer.Size() - destination_offset);
 		m_scheduler.EndRendering();
-		const auto command = m_scheduler.Current().Handle();
+		auto& command = m_scheduler.Current();
 		vk::BufferMemoryBarrier2 before {};
 		before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
 		before.srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
@@ -73,20 +74,15 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 		before.buffer        = buffer.Handle();
 		before.offset        = destination_offset;
 		before.size          = chunk;
-		vk::DependencyInfo dependency {};
-		dependency.dependencyFlags          = vk::DependencyFlagBits::eByRegion;
-		dependency.bufferMemoryBarrierCount = 1;
-		dependency.pBufferMemoryBarriers    = &before;
-		command.pipelineBarrier2(dependency);
+		command.PipelineBarrier2(vk::DependencyFlagBits::eByRegion, {}, std::span {&before, 1}, {});
 		const vk::BufferCopy copy {offset, destination_offset, chunk};
-		command.copyBuffer(m_staging_buffer.Handle(), buffer.Handle(), 1, &copy);
+		command.CopyBuffer(m_staging_buffer.Handle(), buffer.Handle(), std::span {&copy, 1});
 		auto after          = before;
 		after.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
 		after.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
 		after.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
 		after.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
-		dependency.pBufferMemoryBarriers = &after;
-		command.pipelineBarrier2(dependency);
+		command.PipelineBarrier2(vk::DependencyFlagBits::eByRegion, {}, std::span {&after, 1}, {});
 		bytes += chunk;
 		address += chunk;
 		size -= chunk;
@@ -143,6 +139,7 @@ void BufferCache::TouchBuffer(const Buffer& buffer) {
 }
 
 void BufferCache::DeleteBuffer(BufferId id) {
+	InvalidateReadOnlySyncCache();
 	Unregister(id);
 	if (m_scheduler.Active()) {
 		m_scheduler.DeferOperation([this, id] { m_slot_buffers.erase(id); });
@@ -180,7 +177,6 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
-	const auto              native = command.Handle();
 	vk::BufferMemoryBarrier before {};
 	before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
 	before.dstAccessMask       = vk::AccessFlagBits::eTransferRead;
@@ -189,11 +185,10 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	before.buffer              = buffer.Handle();
 	before.offset              = 0;
 	before.size                = buffer.Size();
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &before, 0,
-	                       nullptr);
-	native.copyBuffer(buffer.Handle(), download.buffer->Handle(),
-	                  static_cast<uint32_t>(copies.size()), copies.data());
+	command.PipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::PipelineStageFlagBits::eTransfer, {}, {},
+	                        std::span {&before, 1}, {});
+	command.CopyBuffer(buffer.Handle(), download.buffer->Handle(), copies);
 
 	auto after          = before;
 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
@@ -201,10 +196,10 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	after.buffer        = download.buffer->Handle();
 	after.offset        = download.offset;
 	after.size          = total_size;
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands |
-	                           vk::PipelineStageFlagBits::eHost,
-	                       {}, 0, nullptr, 1, &after, 0, nullptr);
+	command.PipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                        vk::PipelineStageFlagBits::eAllCommands |
+	                            vk::PipelineStageFlagBits::eHost,
+	                        {}, {}, std::span {&after, 1}, {});
 	// Copies are ordered by guest address and may have gaps between them.
 	const auto first_offset = copies.front().srcOffset;
 	const auto end_offset   = copies.back().srcOffset + copies.back().size;
@@ -396,6 +391,7 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 }
 
 BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
+	InvalidateReadOnlySyncCache();
 	const auto end = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
 	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
 	size               = end - vaddr;
@@ -461,26 +457,25 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	    });
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
-	const auto              native = command.Handle();
 	const vk::MemoryBarrier before {
 	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
 		                 vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite,
 	    .dstAccessMask = vk::AccessFlagBits::eTransferWrite};
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
-	                       1, &before, 0, nullptr, 0, nullptr);
+	command.PipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
+	                        std::span {&before, 1}, {}, {});
 	size_t first = 0;
 	for (const auto& upload: uploads) {
-		native.copyBuffer(source.first->Handle(), upload.buffer->Handle(),
-		                  static_cast<uint32_t>(upload.end - first), copies.data() + first);
+		command.CopyBuffer(source.first->Handle(), upload.buffer->Handle(),
+		                   copies.subspan(first, upload.end - first));
 		first = upload.end;
 	}
 	const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
 	                               .dstAccessMask = vk::AccessFlagBits::eMemoryRead |
 	                                                vk::AccessFlagBits::eMemoryWrite};
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::DependencyFlagBits::eByRegion, 1, &after, 0, nullptr, 0, nullptr);
+	command.PipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                        vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::DependencyFlagBits::eByRegion, std::span {&after, 1}, {}, {});
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
@@ -519,8 +514,54 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	}
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
+	if (!is_written && !is_texel_buffer && m_draw_window != 0) {
+		const uint64_t end = vaddr + size;
+		if (buffer.synced_epoch == m_sync_epoch) {
+			if (vaddr >= buffer.synced_vaddr && end <= buffer.synced_end) {
+				return {&buffer, buffer.Offset(vaddr)};
+			}
+			if (vaddr < buffer.synced_vaddr && end >= buffer.synced_vaddr &&
+			    end <= buffer.synced_end) {
+				(void)SynchronizeBuffer(buffer, vaddr, buffer.synced_vaddr - vaddr, false, false);
+				buffer.synced_vaddr = vaddr;
+				return {&buffer, buffer.Offset(vaddr)};
+			}
+			if (vaddr >= buffer.synced_vaddr && vaddr <= buffer.synced_end &&
+			    end > buffer.synced_end) {
+				(void)SynchronizeBuffer(buffer, buffer.synced_end, end - buffer.synced_end, false,
+				                        false);
+				buffer.synced_end = end;
+				return {&buffer, buffer.Offset(vaddr)};
+			}
+			if (vaddr < buffer.synced_vaddr && end > buffer.synced_end) {
+				(void)SynchronizeBuffer(buffer, vaddr, buffer.synced_vaddr - vaddr, false, false);
+				(void)SynchronizeBuffer(buffer, buffer.synced_end, end - buffer.synced_end, false,
+				                        false);
+				buffer.synced_vaddr = vaddr;
+				buffer.synced_end   = end;
+				return {&buffer, buffer.Offset(vaddr)};
+			}
+		}
+		const uint64_t hash =
+		    ((vaddr ^ (size * 0x9e3779b97f4a7c15ull)) * 0x9e3779b97f4a7c15ull) >>
+		    (64u - SYNCED_RANGE_BITS);
+		auto& entry = m_synced_ranges[hash];
+		if (entry.epoch == m_sync_epoch && entry.id == id && vaddr >= entry.vaddr &&
+		    end <= entry.end) {
+			return {&buffer, buffer.Offset(vaddr)};
+		}
+		(void)SynchronizeBuffer(buffer, vaddr, size, false, false);
+		entry = {id, vaddr, end, m_sync_epoch};
+		if (buffer.synced_epoch != m_sync_epoch || size > buffer.synced_end - buffer.synced_vaddr) {
+			buffer.synced_vaddr = vaddr;
+			buffer.synced_end   = end;
+			buffer.synced_epoch = m_sync_epoch;
+		}
+		return {&buffer, buffer.Offset(vaddr)};
+	}
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
+		InvalidateReadOnlySyncCache();
 		m_gpu_modified_ranges.Add(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
 	}
@@ -551,6 +592,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 }
 
 void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds) {
+	InvalidateReadOnlySyncCache();
 	if ((vaddr & 3u) != 0 || size == 0 || (size & 3u) != 0 || size > UINT64_MAX - vaddr) {
 		EXIT("BufferCache: fill range must be dword aligned\n");
 	}
@@ -579,6 +621,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
                              bool src_gds) {
+	InvalidateReadOnlySyncCache();
 	const bool dst_memory = !dst_gds;
 	const bool src_memory = !src_gds;
 	if ((dst_memory && dst_vaddr == 0) || (src_memory && src_vaddr == 0) || size == 0 ||

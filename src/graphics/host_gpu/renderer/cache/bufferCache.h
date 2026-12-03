@@ -55,7 +55,11 @@ public:
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
-	void                   EndDrawWindow() noexcept { m_draw_window++; }
+	void EndDrawWindow() noexcept {
+		m_draw_window++;
+		m_sync_epoch++;
+	}
+	void                   InvalidateReadOnlySyncCache() noexcept { m_sync_epoch++; }
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
@@ -168,8 +172,18 @@ private:
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;
 	StreamBuffer                                      m_device_buffer;
+	struct SyncedRange {
+		BufferId id {};
+		uint64_t vaddr = 0;
+		uint64_t end   = 0;
+		uint64_t epoch = 0;
+	};
+	static constexpr uint32_t SYNCED_RANGE_BITS = 8;
+
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};
+	std::array<SyncedRange, 1u << SYNCED_RANGE_BITS>  m_synced_ranges {};
 	uint64_t                                          m_draw_window = 0;
+	uint64_t                                          m_sync_epoch  = 1;
 	TextureCache&                                     m_texture_cache;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;

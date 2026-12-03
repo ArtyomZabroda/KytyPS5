@@ -1,10 +1,74 @@
 #include "graphics/host_gpu/renderer/dynamicState.h"
 
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/render.h"
 
 namespace Libs::Graphics {
 
-void DynamicState::Commit(const GraphicContext& graphics, vk::CommandBuffer cmdbuf) {
+bool DynamicState::HasDirty() const noexcept {
+	return dirty_state.viewports || dirty_state.scissors || dirty_state.depth_test_enabled ||
+	       dirty_state.depth_write_enabled ||
+	       (depth_test_enabled && dirty_state.depth_compare_op) ||
+	       dirty_state.depth_bounds_test_enabled ||
+	       (depth_bounds_test_enabled && dirty_state.depth_bounds) ||
+	       dirty_state.depth_bias_enabled || (depth_bias_enabled && dirty_state.depth_bias) ||
+	       dirty_state.stencil_test_enabled ||
+	       (stencil_test_enabled &&
+	        (dirty_state.stencil_front_ops || dirty_state.stencil_back_ops ||
+	         dirty_state.stencil_front_reference || dirty_state.stencil_back_reference ||
+	         dirty_state.stencil_front_write_mask || dirty_state.stencil_back_write_mask ||
+	         dirty_state.stencil_front_compare_mask || dirty_state.stencil_back_compare_mask)) ||
+	       dirty_state.cull_mode || dirty_state.front_face || dirty_state.blend_constants ||
+	       dirty_state.line_width || dirty_state.feedback_loop_aspects;
+}
+
+void DynamicState::ClearCommittedDirtyBits() {
+	dirty_state.viewports                 = false;
+	dirty_state.scissors                  = false;
+	dirty_state.depth_test_enabled        = false;
+	dirty_state.depth_write_enabled       = false;
+	if (depth_test_enabled) {
+		dirty_state.depth_compare_op = false;
+	}
+	dirty_state.depth_bounds_test_enabled = false;
+	if (depth_bounds_test_enabled) {
+		dirty_state.depth_bounds = false;
+	}
+	dirty_state.depth_bias_enabled = false;
+	if (depth_bias_enabled) {
+		dirty_state.depth_bias = false;
+	}
+	dirty_state.stencil_test_enabled = false;
+	if (stencil_test_enabled) {
+		dirty_state.stencil_front_ops          = false;
+		dirty_state.stencil_back_ops           = false;
+		dirty_state.stencil_front_reference    = false;
+		dirty_state.stencil_back_reference     = false;
+		dirty_state.stencil_front_write_mask   = false;
+		dirty_state.stencil_back_write_mask    = false;
+		dirty_state.stencil_front_compare_mask = false;
+		dirty_state.stencil_back_compare_mask  = false;
+	}
+	dirty_state.cull_mode             = false;
+	dirty_state.front_face            = false;
+	dirty_state.blend_constants       = false;
+	dirty_state.line_width            = false;
+	dirty_state.feedback_loop_aspects = false;
+}
+
+void DynamicState::Commit(const GraphicContext& graphics, CommandBuffer& cmdbuf) {
+	if (cmdbuf.IsAsyncRecording()) {
+		if (!HasDirty()) {
+			return;
+		}
+		cmdbuf.CommitDynamicState(*this);
+		ClearCommittedDirtyBits();
+	} else {
+		CommitDirect(graphics, cmdbuf.Handle());
+	}
+}
+
+void DynamicState::CommitDirect(const GraphicContext& graphics, vk::CommandBuffer cmdbuf) {
 	if (dirty_state.viewports) {
 		dirty_state.viewports = false;
 		cmdbuf.setViewportWithCount(num_viewports, viewports.data());

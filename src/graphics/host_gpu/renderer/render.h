@@ -23,6 +23,7 @@ class Shader;
 } // namespace HW
 
 struct GraphicContext;
+struct DynamicState;
 struct DrawCallInfo;
 struct DrawEmitInfo;
 struct DrawIndexBufferSource;
@@ -96,13 +97,14 @@ public:
 
 	KYTY_CLASS_NO_COPY(CommandBuffer);
 
-	[[nodiscard]] bool IsInvalid() const noexcept { return m_buffer == nullptr; }
+	[[nodiscard]] bool IsInvalid() const noexcept { return !m_active; }
+	[[nodiscard]] bool IsAsyncRecording() const noexcept;
 
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering() const;
 	void BindGraphicsPipeline(vk::Pipeline pipeline) const {
 		if (m_bound_graphics_pipeline != pipeline) {
-			m_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+			EmitBindGraphicsPipeline(pipeline);
 			m_bound_graphics_pipeline = pipeline;
 		}
 	}
@@ -110,14 +112,79 @@ public:
 	void BindIndexBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::IndexType type) const {
 		if (m_bound_index_buffer != buffer || m_bound_index_offset != offset ||
 		    m_bound_index_type != type) {
-			m_buffer.bindIndexBuffer(buffer, offset, type);
+			EmitBindIndexBuffer(buffer, offset, type);
 			m_bound_index_buffer = buffer;
 			m_bound_index_offset = offset;
 			m_bound_index_type   = type;
 		}
 	}
 
-	[[nodiscard]] vk::CommandBuffer Handle() const noexcept { return m_buffer; }
+	void BindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline) const;
+	void BindVertexBuffers2(uint32_t first_binding, uint32_t binding_count,
+	                        const vk::Buffer* buffers, const vk::DeviceSize* offsets,
+	                        const vk::DeviceSize* sizes) const;
+	void PushConstants(vk::PipelineLayout layout, vk::ShaderStageFlags stage_flags,
+	                   uint32_t offset, uint32_t size, const void* values) const;
+	void PushDescriptorSet(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
+	                       uint32_t set, std::span<const vk::WriteDescriptorSet> writes) const;
+	void UpdateAndBindDescriptorSet(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
+	                                uint32_t first_set, vk::DescriptorSet set,
+	                                std::span<const vk::WriteDescriptorSet> writes) const;
+	void BindDescriptorSets(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
+	                        uint32_t first_set, vk::DescriptorSet set) const;
+	void Draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+	          uint32_t first_instance) const;
+	void DrawIndexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index,
+	                 int32_t vertex_offset, uint32_t first_instance) const;
+	void DrawIndirect(vk::Buffer buffer, vk::DeviceSize offset, uint32_t draw_count,
+	                  uint32_t stride) const;
+	void DrawIndexedIndirect(vk::Buffer buffer, vk::DeviceSize offset, uint32_t draw_count,
+	                         uint32_t stride) const;
+	void DrawMeshTasksEXT(uint32_t group_count_x, uint32_t group_count_y,
+	                      uint32_t group_count_z) const;
+	void Dispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) const;
+	void DispatchBase(uint32_t base_group_x, uint32_t base_group_y, uint32_t base_group_z,
+	                  uint32_t group_count_x, uint32_t group_count_y,
+	                  uint32_t group_count_z) const;
+	void DispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset) const;
+	void CopyBuffer(vk::Buffer src_buffer, vk::Buffer dst_buffer,
+	                std::span<const vk::BufferCopy> regions) const;
+	void CopyBufferToImage(vk::Buffer src_buffer, vk::Image dst_image, vk::ImageLayout dst_layout,
+	                       std::span<const vk::BufferImageCopy> regions) const;
+	void CopyImageToBuffer(vk::Image src_image, vk::ImageLayout src_layout, vk::Buffer dst_buffer,
+	                       std::span<const vk::BufferImageCopy> regions) const;
+	void CopyImage(vk::Image src_image, vk::ImageLayout src_layout, vk::Image dst_image,
+	               vk::ImageLayout dst_layout, std::span<const vk::ImageCopy> regions) const;
+	void FillBuffer(vk::Buffer dst_buffer, vk::DeviceSize dst_offset, vk::DeviceSize size,
+	                uint32_t data) const;
+	void ClearColorImage(vk::Image image, vk::ImageLayout layout, const vk::ClearColorValue& color,
+	                     const vk::ImageSubresourceRange& range) const;
+	void ClearDepthStencilImage(vk::Image image, vk::ImageLayout layout,
+	                            const vk::ClearDepthStencilValue& depth_stencil,
+	                            const vk::ImageSubresourceRange&  range) const;
+	void BeginColorRendering(vk::Rect2D render_area, uint32_t layer_count, vk::ImageView image_view,
+	                         vk::ImageLayout image_layout, vk::AttachmentLoadOp load_op,
+	                         vk::AttachmentStoreOp store_op,
+	                         const vk::ClearValue& clear_value) const;
+	void BeginConditionalRenderingEXT(vk::Buffer buffer, vk::DeviceSize offset) const;
+	void EndConditionalRenderingEXT() const;
+	void ClearAttachments(std::span<const vk::ClearAttachment> attachments,
+	                      std::span<const vk::ClearRect>       rects) const;
+	void PipelineBarrier(vk::PipelineStageFlags src_stage_mask, vk::PipelineStageFlags dst_stage_mask,
+	                     vk::DependencyFlags                    dependency_flags,
+	                     std::span<const vk::MemoryBarrier>       memory_barriers,
+	                     std::span<const vk::BufferMemoryBarrier> buffer_memory_barriers,
+	                     std::span<const vk::ImageMemoryBarrier>  image_memory_barriers) const;
+	void PipelineBarrier2(vk::DependencyFlags                     dependency_flags,
+	                      std::span<const vk::MemoryBarrier2>       memory_barriers,
+	                      std::span<const vk::BufferMemoryBarrier2> buffer_memory_barriers,
+	                      std::span<const vk::ImageMemoryBarrier2>  image_memory_barriers) const;
+	void BeginQuery(vk::QueryPool query_pool, uint32_t query, vk::QueryControlFlags flags) const;
+	void EndQuery(vk::QueryPool query_pool, uint32_t query) const;
+	void CommitDynamicState(const DynamicState& state) const;
+	void FlushRecordChunkIfLarge() const;
+
+	[[nodiscard]] vk::CommandBuffer Handle() const;
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
@@ -134,12 +201,25 @@ private:
 
 	void Begin();
 	void End() const;
+	void BeginRenderingDirect(const RenderState& state) const;
+	void BeginColorRenderingDirect(vk::Rect2D render_area, uint32_t layer_count,
+	                               vk::ImageView image_view, vk::ImageLayout image_layout,
+	                               vk::AttachmentLoadOp load_op, vk::AttachmentStoreOp store_op,
+	                               const vk::ClearValue& clear_value) const;
+	void EndRenderingDirect() const;
+	void EmitBeginRendering(const RenderState& state) const;
+	void EmitEndRendering() const;
+	void EmitBindGraphicsPipeline(vk::Pipeline pipeline) const;
+	void EmitBindIndexBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::IndexType type) const;
 
+	CommandScheduler&   m_scheduler;
 	RenderContext&      m_context;
 	GraphicContext&     m_graphics;
 	vk::CommandBuffer   m_buffer = nullptr;
+	bool                m_active = false;
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering               = false;
+	mutable bool        m_record_rendering        = false;
 	mutable vk::Pipeline   m_bound_graphics_pipeline = nullptr;
 	mutable vk::Buffer     m_bound_index_buffer      = nullptr;
 	mutable vk::DeviceSize m_bound_index_offset      = 0;
@@ -176,6 +256,7 @@ public:
 	                    std::span<PreparedBindings* const> bindings);
 	[[nodiscard]] TextureBinding ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
 	                                            const ShaderRecompiler::IR::DescriptorValue& value);
+	[[nodiscard]] uint64_t       ClampRangeCached(uint64_t addr, uint64_t req_size, bool span_holes);
 
 private:
 	// False, with nothing drawn, when the draw's indirect records need CPU counts.
@@ -263,6 +344,23 @@ private:
 		vk::IndexType  type               = vk::IndexType::eUint16;
 	};
 
+	struct CachedClampRange {
+		uint64_t address     = 0;
+		uint64_t req_size    = 0;
+		uint64_t result_size = 0;
+		uint64_t epoch       = 0;
+		bool     span_holes  = false;
+	};
+	static constexpr uint32_t CLAMP_CACHE_BITS = 7;
+
+	struct CommittedSpan {
+		uint64_t start    = 0;
+		uint64_t end      = 0;
+		uint64_t epoch    = 0;
+		bool     hit_hole = false;
+	};
+	static constexpr uint32_t COMMITTED_SPAN_BITS = 8;
+
 	RenderContext&                        m_context;
 	bool                                  m_lod_stats = Config::LodStatsEnabled();
 	GraphicsBindings                      m_graphics_bindings;
@@ -270,6 +368,8 @@ private:
 	DrawTargets                           m_targets;
 	CachedRenderTargets                   m_cached_rt;
 	CachedIndexBuffer                     m_cached_ib;
+	std::array<CachedClampRange, 1u << CLAMP_CACHE_BITS>    m_clamp_cache {};
+	std::array<CommittedSpan, 1u << COMMITTED_SPAN_BITS>    m_committed_spans {};
 	bool                                  m_rt_cache_hit            = false;
 	uint64_t                              m_last_ps_bindings_epoch  = 0;
 	const ShaderModule*                   m_last_ps_bindings_module = nullptr;

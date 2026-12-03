@@ -12,6 +12,7 @@
 
 namespace Libs::Graphics {
 
+class CommandBuffer;
 struct GraphicContext;
 
 struct StencilOps {
@@ -95,7 +96,10 @@ struct DynamicState {
 	vk::ImageAspectFlags feedback_loop_aspects {};
 
 	/// Commits the dynamic state to the provided command buffer.
-	void Commit(const GraphicContext& graphics, vk::CommandBuffer cmdbuf);
+	void Commit(const GraphicContext& graphics, CommandBuffer& cmdbuf);
+	void CommitDirect(const GraphicContext& graphics, vk::CommandBuffer cmdbuf);
+	[[nodiscard]] bool HasDirty() const noexcept;
+	void               ClearCommittedDirtyBits();
 
 	/// Invalidates all dynamic state to be flushed into the next command buffer.
 	void Invalidate() { std::memset(&dirty_state, 0xFF, sizeof(dirty_state)); }

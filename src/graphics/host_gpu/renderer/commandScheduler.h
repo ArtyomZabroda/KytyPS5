@@ -8,8 +8,11 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -20,7 +23,7 @@ namespace Libs::Graphics {
 
 class CommandScheduler {
 public:
-	CommandScheduler(RenderContext& context, GraphicContext& graphics);
+	CommandScheduler(RenderContext& context, GraphicContext& graphics, bool async_record = false);
 	~CommandScheduler();
 	KYTY_CLASS_NO_COPY(CommandScheduler);
 
@@ -46,6 +49,9 @@ public:
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
+	[[nodiscard]] bool IsAsyncRecording() const noexcept { return m_async_record; }
+	void               DrainRecordThread();
+	void               FlushRecordChunkIfLarge();
 	void                           CheckActive() const;
 	CommandBuffer&                 Current();
 	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
@@ -62,7 +68,7 @@ private:
 		~CommandPool();
 		KYTY_CLASS_NO_COPY(CommandPool);
 
-		vk::CommandBuffer Commit();
+		vk::CommandBuffer Commit(uint64_t tick);
 
 	private:
 		static constexpr size_t GrowStep = 4;
@@ -85,11 +91,73 @@ private:
 		std::optional<GuestRange>    affected_range = std::nullopt;
 	};
 
-	void BeginNext();
-	void PriorityOperationsThread(std::stop_token stop);
-	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority,
-	                    std::optional<GuestRange> affected_range = std::nullopt);
-	void RunOperation(Common::UniqueFunction<void>&& operation);
+	enum class RecordOp : uint8_t {
+		BeginCommandBuffer,
+		SubmitCommandBuffer,
+		BeginRendering,
+		EndRendering,
+		BindPipeline,
+		BindVertexBuffers2,
+		BindIndexBuffer,
+		PushConstants,
+		PushDescriptorSet,
+		UpdateAndBindDescriptorSet,
+		BindDescriptorSets,
+		Draw,
+		DrawIndexed,
+		DrawIndirect,
+		DrawIndexedIndirect,
+		DrawMeshTasksEXT,
+		Dispatch,
+		DispatchBase,
+		DispatchIndirect,
+		CopyBuffer,
+		CopyBufferToImage,
+		CopyImageToBuffer,
+		CopyImage,
+		FillBuffer,
+		ClearColorImage,
+		ClearDepthStencilImage,
+		BeginColorRendering,
+		BeginConditionalRenderingEXT,
+		EndConditionalRenderingEXT,
+		ClearAttachments,
+		PipelineBarrier,
+		PipelineBarrier2,
+		BeginQuery,
+		EndQuery,
+		CommitDynamicState,
+	};
+
+	struct RecordHeader {
+		RecordOp op;
+		uint8_t  flags    = 0;
+		uint16_t reserved = 0;
+		uint32_t size     = 0;
+	};
+	static_assert(sizeof(RecordHeader) == 8);
+
+	struct RecordChunk {
+		static constexpr size_t DefaultSize     = 64 * 1024;
+		static constexpr size_t AutoFlushBytes  = DefaultSize;
+		static constexpr size_t MaxNormalChunks = 64;
+
+		std::unique_ptr<std::byte[]> data;
+		size_t                       capacity = 0;
+		size_t                       used     = 0;
+	};
+
+	void       BeginNext();
+	void       PriorityOperationsThread(std::stop_token stop);
+	void       QueueOperation(Common::UniqueFunction<void>&& operation, bool priority,
+	                          std::optional<GuestRange> affected_range = std::nullopt);
+	void       RunOperation(Common::UniqueFunction<void>&& operation);
+	void       SubmitDirect(SubmitInfo submit, uint64_t tick);
+	std::byte* AllocRecord(RecordOp op, size_t payload_bytes);
+	void       FlushRecordChunk(bool force);
+	std::unique_ptr<RecordChunk> AcquireChunk(size_t min_capacity);
+	void       RecordThread(std::stop_token stop);
+	void       ReplayChunk(const RecordChunk& chunk);
 
 	MasterSemaphore              m_master;
 	RenderContext&               m_context;
@@ -105,6 +173,21 @@ private:
 	std::optional<GuestRange>    m_priority_active_range;
 	OperationState               m_operation_state      = OperationState::Open;
 	std::jthread                 m_priority_thread;
+
+	bool                                      m_async_record = false;
+	std::unique_ptr<RecordChunk>              m_write_chunk;
+	std::deque<std::unique_ptr<RecordChunk>>  m_record_queue;
+	std::vector<std::unique_ptr<RecordChunk>> m_free_chunks;
+	size_t                                    m_allocated_chunks = 0;
+	std::mutex                                m_record_mutex;
+	std::condition_variable                   m_record_cv;
+	bool                                      m_record_busy     = false;
+	bool                                      m_record_sleeping = false;
+	uint32_t                                  m_record_waiters  = 0;
+	std::atomic<uint64_t>                     m_submitted_tick {0};
+	std::jthread                              m_record_thread;
+
+	friend class CommandBuffer;
 };
 
 } // namespace Libs::Graphics

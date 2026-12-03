@@ -775,6 +775,44 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	}
 }
 
+uint64_t RenderExecutor::ClampRangeCached(uint64_t addr, uint64_t req_size, bool span_holes) {
+	const auto range_epoch = Libs::LibKernel::Memory::VirtualRangeEpoch();
+	if (!span_holes) {
+		const uint64_t span_idx =
+		    ((addr >> 20u) * 0x9e3779b97f4a7c15ull) >> (64u - COMMITTED_SPAN_BITS);
+		auto& span = m_committed_spans[span_idx];
+		if (span.epoch == range_epoch && addr >= span.start && addr < span.end) {
+			if (req_size <= span.end - addr) {
+				return req_size;
+			}
+			if (span.hit_hole) {
+				return span.end - addr;
+			}
+		}
+		const uint64_t clamped  = Libs::LibKernel::Memory::ClampRangeSize(addr, req_size, false);
+		const uint64_t end      = addr + clamped;
+		const bool     hit_hole = clamped < req_size;
+		if (span.epoch == range_epoch && addr <= span.end && end >= span.start) {
+			span.start = std::min(span.start, addr);
+			span.end   = std::max(span.end, end);
+			span.hit_hole |= hit_hole;
+		} else {
+			span = {addr, end, range_epoch, hit_hole};
+		}
+		return clamped;
+	}
+	const uint64_t hash =
+	    (addr ^ (req_size * 0x9e3779b97f4a7c15ull) ^ uint64_t {span_holes}) * 0x9e3779b97f4a7c15ull;
+	auto& entry = m_clamp_cache[hash >> (64u - CLAMP_CACHE_BITS)];
+	if (entry.epoch == range_epoch && entry.address == addr && entry.req_size == req_size &&
+	    entry.span_holes == span_holes) {
+		return entry.result_size;
+	}
+	const uint64_t clamped = Libs::LibKernel::Memory::ClampRangeSize(addr, req_size, span_holes);
+	entry                  = {addr, req_size, clamped, range_epoch, span_holes};
+	return clamped;
+}
+
 void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 	KYTY_PROFILER_FUNCTION();
 	auto& cache = m_context.GetBufferCache();
@@ -820,13 +858,13 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				const auto  limit =
 				    uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
 				    (graphics.StorageMinAlignment() - 1);
-				size = Libs::LibKernel::Memory::ClampRangeSize(
-				    address, std::min({size, uint64_t {256} * 1024 * 1024, limit}));
+				size = ClampRangeCached(
+				    address, std::min({size, uint64_t {256} * 1024 * 1024, limit}), false);
 			} else if (size >= (uint64_t {1} << 30u)) {
 				//  PPSA18026
 				// Finite descriptors can span sparse PRT holes; oversized pool windows are mapped
 				// in pieces, so they end at their last committed range.
-				size = Libs::LibKernel::Memory::ClampRangeSize(address, size, true);
+				size = ClampRangeCached(address, size, true);
 			}
 			source = {address, size, cache.FindBuffer(address, size)};
 		}
@@ -1002,7 +1040,6 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     const PipelineCache::Pipeline&     pipeline,
                                     std::span<PreparedBindings* const> prepared_bindings) {
 	KYTY_PROFILER_FUNCTION();
-	auto                           vk_buffer              = buffer.Handle();
 	size_t                         image_descriptor_count = 0;
 	ShaderRecompiler::IR::PushData push_data;
 	bool                           has_push_data = false;
@@ -1033,11 +1070,11 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			buffer.EndRendering();
 			const auto barrier       = MakeGdsDependency(descriptors.gds.buffer);
 			const auto shader_stages = ShaderPipelineStages(NativeShaderStage(program.stage));
-			vk_buffer.pipelineBarrier(
+			buffer.PipelineBarrier(
 			    vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eTransfer |
 			        vk::PipelineStageFlagBits::eAllGraphics |
 			        vk::PipelineStageFlagBits::eComputeShader,
-			    shader_stages, vk::DependencyFlags {}, 0, nullptr, 1, &barrier, 0, nullptr);
+			    shader_stages, vk::DependencyFlags {}, {}, std::span {&barrier, 1}, {});
 		}
 
 		for (uint32_t i = 0; i < program.info.images.size(); i++) {
@@ -1064,19 +1101,19 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				              image.binding.attachment_access | vk::AccessFlagBits2::eShaderRead |
 				                  (image.binding.shader_write ? vk::AccessFlagBits2::eShaderWrite
 				                                              : vk::AccessFlags2 {}),
-				              {}, vk_buffer);
+				              {}, buffer);
 			} else if (image.binding.force_general && !image.info.IsDepth()) {
 				const vk::AccessFlags2 storage_access = image.binding.shader_write
 				                                            ? vk::AccessFlagBits2::eShaderWrite
 				                                            : vk::AccessFlags2 {};
 				image.Transit(vk::ImageLayout::eGeneral,
-				              vk::AccessFlagBits2::eShaderRead | storage_access, {}, vk_buffer);
+				              vk::AccessFlagBits2::eShaderRead | storage_access, {}, buffer);
 			} else if (storage) {
 				image.Transit(vk::ImageLayout::eGeneral,
 				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-				              range, vk_buffer);
+				              range, buffer);
 			} else {
-				image.Transit(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
+				image.Transit(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, range, buffer);
 			}
 			binding.layout = image.backing.state.layout;
 		}
@@ -1101,7 +1138,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 						break;
 					case BindingKind::BdaPagetable:
 					case BindingKind::FaultBuffer: {
-						auto& cache = m_context.GetBufferCache();
+						auto&       cache      = m_context.GetBufferCache();
 						const auto* bda_buffer = kind == BindingKind::BdaPagetable
 						                             ? cache.GetBdaPageTableBuffer()
 						                             : cache.GetFaultBuffer();
@@ -1159,25 +1196,18 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	}
 
 	if (has_push_data) {
-		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
-		                        sizeof(push_data), push_data.dwords.data());
+		buffer.PushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0, sizeof(push_data),
+		                     push_data.dwords.data());
 	}
 
 	if (!m_descriptor_writes.empty()) {
 		if (pipeline.uses_push_descriptors) {
-			vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, 0,
-			                               static_cast<uint32_t>(m_descriptor_writes.size()),
-			                               m_descriptor_writes.data());
+			buffer.PushDescriptorSet(pipeline_bind_point, pipeline.pipeline_layout, 0,
+			                         m_descriptor_writes);
 		} else {
 			const auto set = m_context.GetDescriptorHeap().Commit(pipeline.descriptor_set_layout);
-			for (auto& write: m_descriptor_writes) {
-				write.dstSet = set;
-			}
-			m_context.GetGraphics().device.updateDescriptorSets(
-			    static_cast<uint32_t>(m_descriptor_writes.size()), m_descriptor_writes.data(), 0,
-			    nullptr);
-			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, 0, 1, &set,
-			                             0, nullptr);
+			buffer.UpdateAndBindDescriptorSet(pipeline_bind_point, pipeline.pipeline_layout, 0, set,
+			                                  m_descriptor_writes);
 		}
 	}
 }

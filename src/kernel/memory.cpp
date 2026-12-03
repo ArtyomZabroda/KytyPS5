@@ -173,6 +173,7 @@ static std::atomic<uint64_t> g_test_free_range_visits {0};
 // callback or a guest memory access. Readers outside an operation take the state lock shared.
 static std::recursive_mutex g_memory_operation_mutex;
 static std::shared_mutex    g_memory_state_mutex;
+static std::atomic<uint64_t> g_virtual_range_epoch {1};
 
 #include "memoryAddressSpace.inc"
 
@@ -240,6 +241,7 @@ public:
 		auto inserted = m_ranges.emplace_hint(position, start, r);
 		UpdatePageTableEntries(inserted->second, true);
 		MergeAroundUnlocked(inserted);
+		g_virtual_range_epoch.fetch_add(1, std::memory_order_release);
 		return true;
 	}
 
@@ -247,9 +249,14 @@ public:
 		auto position = m_ranges.find(start);
 		if (position != m_ranges.end() && position->second.size == size) {
 			EraseUnlocked(position);
+			g_virtual_range_epoch.fetch_add(1, std::memory_order_release);
 			return true;
 		}
-		return RemoveUnlocked(start, size);
+		const bool removed = RemoveUnlocked(start, size);
+		if (removed) {
+			g_virtual_range_epoch.fetch_add(1, std::memory_order_release);
+		}
+		return removed;
 	}
 
 	bool HasOverlap(uint64_t start, uint64_t size) {
@@ -312,6 +319,7 @@ public:
 		first->second = replacement;
 		UpdatePageTableEntries(first->second, true);
 		MergeAroundUnlocked(first);
+		g_virtual_range_epoch.fetch_add(1, std::memory_order_release);
 		return true;
 	}
 
@@ -327,6 +335,7 @@ public:
 
 	void Protect(uint64_t start, uint64_t size, int protection) {
 		EditUnlocked(start, size, [protection](Range* r) { r->protection = protection; });
+		g_virtual_range_epoch.fetch_add(1, std::memory_order_release);
 	}
 
 	bool Query(uint64_t addr, int flags, Range* out) {
@@ -830,6 +839,10 @@ void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	    !TryReadBufferBacking(vaddr, data, size)) {
 		std::memcpy(data, reinterpret_cast<const void*>(vaddr), size);
 	}
+}
+
+uint64_t VirtualRangeEpoch() noexcept {
+	return g_virtual_range_epoch.load(std::memory_order_acquire);
 }
 
 uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {

@@ -233,6 +233,29 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	command_buffer.pipelineBarrier2(dependency);
 }
 
+void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
+                    std::optional<ImageSubresourceRange> range,
+                    const CommandBuffer&                 command_buffer) {
+	const auto transfer_access =
+	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+	vk::PipelineStageFlags2 destination_stage {};
+	if (static_cast<bool>(destination_access & transfer_access)) {
+		destination_stage |= vk::PipelineStageFlagBits2::eTransfer;
+	}
+	if (!destination_access ||
+	    static_cast<bool>(destination_access & ~vk::AccessFlags2 {transfer_access})) {
+		destination_stage |=
+		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+	}
+	const auto barriers =
+	    GetBarriers(destination_layout, destination_access, destination_stage, range);
+	if (barriers.empty()) {
+		return;
+	}
+	m_scheduler.EndRendering();
+	command_buffer.PipelineBarrier2(vk::DependencyFlags {}, {}, {}, barriers);
+}
+
 void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
                    uint64_t size) {
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
@@ -256,18 +279,17 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	dependency.pBufferMemoryBarriers    = &buffer_barrier;
 	dependency.imageMemoryBarrierCount  = static_cast<uint32_t>(image_barriers.size());
 	dependency.pImageMemoryBarriers     = image_barriers.data();
-	auto command                        = m_scheduler.Current().Handle();
-	command.pipelineBarrier2(dependency);
-	command.copyBufferToImage(buffer, backing.image, vk::ImageLayout::eTransferDstOptimal,
-	                          static_cast<uint32_t>(copies.size()), copies.data());
+	auto& command                       = m_scheduler.Current();
+	command.PipelineBarrier2(dependency.dependencyFlags, {},
+	                         std::span {&buffer_barrier, 1}, image_barriers);
+	command.CopyBufferToImage(buffer, backing.image, vk::ImageLayout::eTransferDstOptimal, copies);
 	buffer_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
 	buffer_barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
 	buffer_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
 	buffer_barrier.dstAccessMask =
 	    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
-	dependency.imageMemoryBarrierCount = 0;
-	dependency.pImageMemoryBarriers    = nullptr;
-	command.pipelineBarrier2(dependency);
+	command.PipelineBarrier2(dependency.dependencyFlags, {},
+	                         std::span {&buffer_barrier, 1}, {});
 }
 
 void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer,
@@ -294,18 +316,17 @@ void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buf
 	dependency.pBufferMemoryBarriers    = &buffer_barrier;
 	dependency.imageMemoryBarrierCount  = static_cast<uint32_t>(image_barriers.size());
 	dependency.pImageMemoryBarriers     = image_barriers.data();
-	auto command                        = m_scheduler.Current().Handle();
-	command.pipelineBarrier2(dependency);
-	command.copyImageToBuffer(backing.image, vk::ImageLayout::eTransferSrcOptimal, buffer,
-	                          static_cast<uint32_t>(copies.size()), copies.data());
+	auto& command                       = m_scheduler.Current();
+	command.PipelineBarrier2(dependency.dependencyFlags, {},
+	                         std::span {&buffer_barrier, 1}, image_barriers);
+	command.CopyImageToBuffer(backing.image, vk::ImageLayout::eTransferSrcOptimal, buffer, copies);
 	buffer_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eCopy;
 	buffer_barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
 	buffer_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
 	buffer_barrier.dstAccessMask =
 	    vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
-	dependency.imageMemoryBarrierCount = 0;
-	dependency.pImageMemoryBarriers    = nullptr;
-	command.pipelineBarrier2(dependency);
+	command.PipelineBarrier2(dependency.dependencyFlags, {},
+	                         std::span {&buffer_barrier, 1}, {});
 }
 
 std::pair<uint32_t, uint32_t> Image::SanitizeCopyLayers(const Image& source,
@@ -372,12 +393,13 @@ void Image::CopyImage(Image& source) {
 			copy.extent                    = {width, height, destination_layers};
 		}
 	}
-	auto command = m_scheduler.Current().Handle();
+	auto& command = m_scheduler.Current();
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
 	               command);
 	Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, command);
-	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, backing.image,
-	                  vk::ImageLayout::eTransferDstOptimal, levels, copies.data());
+	command.CopyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, backing.image,
+	                  vk::ImageLayout::eTransferDstOptimal,
+	                  std::span {copies.data(), levels});
 }
 
 void Image::Resolve(Image& source, const ImageSubresourceRange& source_range,

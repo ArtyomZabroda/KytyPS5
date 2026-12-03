@@ -1124,24 +1124,23 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				for (uint32_t slice = 0; slice < count && expand; slice++) {
 					m_buffer_cache.MarkColorMetadataChecked(run(slice), mip.size, keys);
 				}
-				const auto command = m_scheduler.Current().Handle();
-				const auto area    = BeginColorRendering(image, view.format, view.base_level,
-				                                         image_first, count, nullptr, command);
+				const auto& command = m_scheduler.Current();
+				const auto  area    = BeginColorRendering(image, view.format, view.base_level,
+				                                          image_first, count, nullptr, command);
 				vk::ClearRect rect {.rect = area, .layerCount = 1};
 				for (uint32_t slice = 0; slice < count; slice++) {
 					rect.baseArrayLayer = slice;
 					for (uint32_t key = 0; key < clears.size(); key++) {
 						if ((keys & (1u << key)) != 0) {
-							const vk::ConditionalRenderingBeginInfoEXT predicate {
-							    .buffer = predicates,
-							    .offset = (slice * clears.size() + key) * sizeof(uint32_t)};
-							command.beginConditionalRenderingEXT(&predicate);
-							command.clearAttachments(1, &clears[key], 1, &rect);
-							command.endConditionalRenderingEXT();
+							command.BeginConditionalRenderingEXT(
+							    predicates, (slice * clears.size() + key) * sizeof(uint32_t));
+							command.ClearAttachments(std::span {&clears[key], 1},
+							                         std::span {&rect, 1});
+							command.EndConditionalRenderingEXT();
 						}
 					}
 				}
-				command.endRendering();
+				command.EndRendering();
 				CommitGpuWrite(image);
 				return;
 			}
@@ -1704,25 +1703,24 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 		EXIT_NOT_IMPLEMENTED(range.aspectMask != vk::ImageAspectFlagBits::eColor ||
 		                     range.levelCount != 1);
 		BeginColorRendering(image, format, range.baseMipLevel, range.baseArrayLayer,
-		                    range.layerCount, &clear, command.Handle());
-		command.Handle().endRendering();
+		                    range.layerCount, &clear, command);
+		command.EndRendering();
 		CommitGpuWrite(image);
 		return;
 	}
 	image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
-	              command.Handle());
+	              command);
 	auto native_range = range;
 	if (image.info.IsVolume()) {
 		native_range.baseArrayLayer = 0;
 		native_range.layerCount     = 1;
 	}
 	if (range.aspectMask == vk::ImageAspectFlagBits::eColor) {
-		command.Handle().clearColorImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal,
-		                                 &clear.color, 1, &native_range);
+		command.ClearColorImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal,
+		                        clear.color, native_range);
 	} else {
-		command.Handle().clearDepthStencilImage(image.backing.image,
-		                                        vk::ImageLayout::eTransferDstOptimal,
-		                                        &clear.depthStencil, 1, &native_range);
+		command.ClearDepthStencilImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal,
+		                               clear.depthStencil, native_range);
 	}
 	CommitGpuWrite(image);
 }
@@ -1730,7 +1728,7 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, uint32_t level,
                                              uint32_t layer, uint32_t layers,
                                              const vk::ClearValue* clear,
-                                             vk::CommandBuffer     command) {
+                                             const CommandBuffer&  command) {
 	ImageViewInfo view {};
 	view.format      = format;
 	view.type        = layers == 1 ? vk::ImageViewType::e2D : vk::ImageViewType::e2DArray;
@@ -1742,23 +1740,17 @@ vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, ui
 	              vk::AccessFlagBits2::eColorAttachmentRead |
 	                  vk::AccessFlagBits2::eColorAttachmentWrite,
 	              {}, command);
-	vk::RenderingAttachmentInfo attachment {};
-	attachment.imageView   = image.FindView(view);
-	attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
-	attachment.loadOp      = vk::AttachmentLoadOp::eLoad;
-	attachment.storeOp     = vk::AttachmentStoreOp::eStore;
-	if (clear != nullptr) {
-		attachment.loadOp     = vk::AttachmentLoadOp::eClear;
-		attachment.clearValue = *clear;
-	}
-	vk::RenderingInfo rendering {};
-	rendering.renderArea.extent    = {std::max(image.info.extent.width >> level, 1u),
-	                                  std::max(image.info.extent.height >> level, 1u)};
-	rendering.layerCount           = layers;
-	rendering.colorAttachmentCount = 1;
-	rendering.pColorAttachments    = &attachment;
-	command.beginRendering(&rendering);
-	return rendering.renderArea;
+	const vk::Rect2D render_area {
+	    .offset = {0, 0},
+	    .extent = {std::max(image.info.extent.width >> level, 1u),
+	               std::max(image.info.extent.height >> level, 1u)}};
+	const vk::AttachmentLoadOp load_op =
+	    clear != nullptr ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
+	const vk::ClearValue clear_value = clear != nullptr ? *clear : vk::ClearValue {};
+	command.BeginColorRendering(render_area, layers, image.FindView(view),
+	                            vk::ImageLayout::eColorAttachmentOptimal, load_op,
+	                            vk::AttachmentStoreOp::eStore, clear_value);
+	return render_area;
 }
 
 void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset) {
@@ -1917,9 +1909,9 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	barrier.offset              = download.offset;
 	barrier.size                = range.size;
 	m_scheduler.EndRendering();
-	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
-	                                               1, &barrier, 0, nullptr);
+	m_scheduler.Current().PipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                                        vk::PipelineStageFlagBits::eHost, {}, {},
+	                                        std::span {&barrier, 1}, {});
 	// With storage readback, guest accesses to its pages wait until the stored data lands.
 	if (m_readback_storage_images) {
 		{

@@ -2,6 +2,7 @@
 
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/render.h"
 
 #include <algorithm>
 
@@ -32,14 +33,20 @@ OcclusionQueries::~OcclusionQueries() {
 	}
 }
 
-int32_t OcclusionQueries::BeginQuery(vk::CommandBuffer command) {
+int32_t OcclusionQueries::BeginQuery(const CommandBuffer& command) {
 	if (m_begun - m_read == QUERY_COUNT) {
 		m_uncounted++;
 		return -1;
 	}
 	const auto query = static_cast<uint32_t>(m_begun++ % QUERY_COUNT);
-	command.beginQuery(m_pool, query, m_control);
+	command.BeginQuery(m_pool, query, m_control);
 	return static_cast<int32_t>(query);
+}
+
+void OcclusionQueries::End(const CommandBuffer& command, int32_t query) const {
+	if (query >= 0) {
+		command.EndQuery(m_pool, static_cast<uint32_t>(query));
+	}
 }
 
 void OcclusionQueries::Dump(uint64_t address) {

@@ -7331,8 +7331,10 @@ public:
       snapshot_of(buffer, offset, index);
     };
     {
+      scheduler.DrainRecordThread();
       const RecordedCommandCounter counter;
       context.PrepareBda();
+      scheduler.DrainRecordThread();
       Require(name, "one barrier pair",
               RecordedCommandCounter::barriers == 2 && RecordedCommandCounter::copies == 1,
               "two ranges of one buffer did not upload in one copy behind one barrier pair");
@@ -7394,8 +7396,10 @@ public:
     const auto low = cache.FindBuffer(base, page);
     const auto high = cache.FindBuffer(base + page, 2 * page);
     {
+      scheduler.DrainRecordThread();
       const RecordedCommandCounter counter;
       context.PrepareBda();
+      scheduler.DrainRecordThread();
       Require(name, "shared barrier pair",
               RecordedCommandCounter::barriers == 2 && RecordedCommandCounter::copies == 2,
               "two buffers did not upload behind one barrier pair");
@@ -8815,8 +8819,10 @@ public:
         htile_storage.info.resources.layers = layers;
         htile_storage.info.mip_layout[0].size = htile_storage.info.data.size;
         htile_storage.view_info.layer_count = layers;
+        scheduler.DrainRecordThread();
         const RecordedCommandCounter counter;
         const auto id = texture_cache.FindImage(htile_storage);
+        scheduler.DrainRecordThread();
         Require(name, "HTile array copy commands",
                 counter.image_copies == (layers == 1 ? 1u : 0u),
                 "the depth array did not convert in a single image copy");
@@ -8864,10 +8870,12 @@ public:
       // Exercise the buffer fallback in the reverse direction.
       ImageId prefix_id{};
       {
+        scheduler.DrainRecordThread();
         const RecordedCommandCounter counter;
         m_runtime_context.maintenance8_enabled = false;
         prefix_id = texture_cache.FindImage(depth_prefix);
         m_runtime_context.maintenance8_enabled = true;
+        scheduler.DrainRecordThread();
         Require(name, "HTile array copy without maintenance8", counter.image_copies == 0,
                 "a cross-aspect image copy requires maintenance8");
       }
@@ -13878,6 +13886,7 @@ public:
                              .wave_size = 64, .user_sgpr = 4, .tgid_x_en = true});
         set_buffer(0, output, 16u * sizeof(u32));
         const auto tick = scheduler.CurrentTick();
+        scheduler.DrainRecordThread();
         const RecordedCommandCounter counter;
         if (test.transfer) {
           const std::array<u32, 3> packet{static_cast<u32>(args),
@@ -13893,6 +13902,7 @@ public:
                   CpOpDispatchIndirect(processor, 0xc0011600u, packet.data(), 0, 0) == 2,
                   "the offset indirect packet was not consumed");
         }
+        scheduler.DrainRecordThread();
         // The writers' trailing barriers already cover indirect argument reads.
         Require(name, "no argument barrier", RecordedCommandCounter::indirect_barriers == 0,
                 "the indirect dispatch recorded its own argument barrier");
@@ -22608,9 +22618,11 @@ public:
           const bool filled = RenderExecutorTestAccess::DrawAuto(
               executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
           buffers[10] = 0;
+          scheduler.DrainRecordThread();
           const RecordedCommandCounter counter;
           const bool drawn = filled && RenderExecutorTestAccess::DrawAuto(
               executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+          scheduler.DrainRecordThread();
           const auto &bound = RecordedCommandCounter::vertex_buffers;
           const auto null_buffer = static_cast<VkBuffer>(
               context.GetBufferCache().GetBuffer(NULL_BUFFER_ID).Handle());

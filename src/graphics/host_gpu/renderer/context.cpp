@@ -17,27 +17,25 @@
 namespace Libs::Graphics {
 
 CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
-    : m_context(scheduler.Context()), m_graphics(scheduler.Graphics()) {}
+    : m_scheduler(scheduler), m_context(scheduler.Context()), m_graphics(scheduler.Graphics()) {}
 
 void CommandBuffer::Begin() {
-	EXIT_IF(m_rendering || IsInvalid());
+	EXIT_IF(m_record_rendering || m_buffer == nullptr);
 	m_bound_graphics_pipeline = nullptr;
 	m_bound_index_buffer      = nullptr;
-	auto buffer = Handle();
 
 	vk::CommandBufferBeginInfo begin_info {};
 	begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 
-	auto result = buffer.begin(&begin_info);
+	auto result = m_buffer.begin(&begin_info);
 
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 }
 
 void CommandBuffer::End() const {
-	EndRendering();
-	auto buffer = Handle();
+	EndRenderingDirect();
 
-	auto result = buffer.end();
+	auto result = m_buffer.end();
 
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 }
@@ -47,6 +45,24 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 		return;
 	}
 	EndRendering();
+	EmitBeginRendering(state);
+	m_render_state = state;
+	// The open pass holds the cleared contents, so a later clear begins a new pass.
+	m_render_state.depth_stencil_attachment.depth_clear   = false;
+	m_render_state.depth_stencil_attachment.stencil_clear = false;
+	m_rendering                                           = true;
+}
+
+void CommandBuffer::EndRendering() const {
+	if (!m_rendering) {
+		return;
+	}
+	EmitEndRendering();
+	m_rendering = false;
+}
+
+void CommandBuffer::BeginRenderingDirect(const RenderState& state) const {
+	EndRenderingDirect();
 
 	std::array<vk::RenderingAttachmentInfo, RENDER_COLOR_ATTACHMENTS_MAX> colors {};
 	for (uint32_t i = 0; i < state.num_color_attachments; i++) {
@@ -81,20 +97,16 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	rendering.pColorAttachments    = colors.data();
 	rendering.pDepthAttachment     = depth_stencil.has_depth ? &depth : nullptr;
 	rendering.pStencilAttachment   = depth_stencil.has_stencil ? &stencil : nullptr;
-	Handle().beginRendering(rendering);
-	m_render_state = state;
-	// The open pass holds the cleared contents, so a later clear begins a new pass.
-	m_render_state.depth_stencil_attachment.depth_clear   = false;
-	m_render_state.depth_stencil_attachment.stencil_clear = false;
-	m_rendering                                           = true;
+	m_buffer.beginRendering(rendering);
+	m_record_rendering = true;
 }
 
-void CommandBuffer::EndRendering() const {
-	if (!m_rendering) {
+void CommandBuffer::EndRenderingDirect() const {
+	if (!m_record_rendering) {
 		return;
 	}
-	Handle().endRendering();
-	m_rendering = false;
+	m_buffer.endRendering();
+	m_record_rendering = false;
 }
 
 } // namespace Libs::Graphics

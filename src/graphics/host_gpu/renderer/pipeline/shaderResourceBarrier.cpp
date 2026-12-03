@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/render.h"
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderBindings.h"
 
@@ -100,6 +101,14 @@ void ShaderAccessBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags sou
 	                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
+void ShaderAccessBarrier(const CommandBuffer& buffer, vk::PipelineStageFlags source_stages) {
+	const vk::MemoryBarrier barrier {
+	    .srcAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
+	    .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite};
+	buffer.PipelineBarrier(source_stages, vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::DependencyFlags {}, std::span {&barrier, 1}, {}, {});
+}
+
 void ShaderWriteHazardBarrier(vk::CommandBuffer      vk_buffer,
                               vk::PipelineStageFlags destination_stages) {
 	const vk::MemoryBarrier barrier {
@@ -109,6 +118,15 @@ void ShaderWriteHazardBarrier(vk::CommandBuffer      vk_buffer,
 	                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
+void ShaderWriteHazardBarrier(const CommandBuffer&   buffer,
+                              vk::PipelineStageFlags destination_stages) {
+	const vk::MemoryBarrier barrier {
+	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
+	    .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite};
+	buffer.PipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, destination_stages,
+	                       vk::DependencyFlags {}, std::span {&barrier, 1}, {}, {});
+}
+
 void ShaderWriteBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages) {
 	const auto barrier = MakeShaderWriteDependency();
 	vk_buffer.pipelineBarrier(source_stages,
@@ -116,6 +134,15 @@ void ShaderWriteBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags sour
 	                              vk::PipelineStageFlagBits::eAllGraphics |
 	                              vk::PipelineStageFlagBits::eTransfer,
 	                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
+void ShaderWriteBarrier(const CommandBuffer& buffer, vk::PipelineStageFlags source_stages) {
+	const auto barrier = MakeShaderWriteDependency();
+	buffer.PipelineBarrier(source_stages,
+	                       vk::PipelineStageFlagBits::eComputeShader |
+	                           vk::PipelineStageFlagBits::eAllGraphics |
+	                           vk::PipelineStageFlagBits::eTransfer,
+	                       vk::DependencyFlags {}, std::span {&barrier, 1}, {}, {});
 }
 
 } // namespace Libs::Graphics
