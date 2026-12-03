@@ -30,6 +30,10 @@
 #include <filesystem>
 #include <thread>
 
+#ifdef __LLVM_INSTR_PROFILE_GENERATE
+#include <profile/instr_prof_interface.h>
+#endif
+
 namespace Emulator {
 
 static void PrintSystemInfo() {
@@ -136,6 +140,10 @@ static void Execute(const std::filesystem::path& game_patch) {
 		Common::Singleton<Loader::RuntimeLinker>::Instance()->Execute(game_patch);
 	}).detach();
 	Libs::Graphics::WindowRun();
+#ifdef __LLVM_INSTR_PROFILE_GENERATE
+	// quick_exit skips LLVM's atexit profile writer.
+	__llvm_profile_dump();
+#endif
 	std::quick_exit(0);
 }
 
