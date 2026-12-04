@@ -1066,6 +1066,81 @@ void TestFullRegionGpuUnmarkBatching() {
   Release(memory);
 }
 
+void TestShardedCpuDirtyEpochs() {
+  constexpr auto region_size = Libs::Graphics::TRACKER_REGION_SIZE;
+  constexpr auto shard_size = Libs::Graphics::TRACKER_SHARD_SIZE;
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+
+  // Allocate 4 regions so we can pick a 4 MiB-aligned 3-region span (> 4 MiB).
+  auto *memory = Allocate((region_size * 4) / page_size);
+  const auto allocation_base = reinterpret_cast<uint64_t>(memory);
+  const auto span_base =
+      (allocation_base + region_size - 1) & ~(region_size - 1);
+  const auto span_size = region_size * 2 + shard_size;
+  Check(span_base + region_size * 3 <= allocation_base + region_size * 4,
+        "test allocation does not contain a 3-region span");
+
+  // Untracked regions must report epoch 0.
+  Check(tracker.CpuDirtyEpoch(span_base, span_size) == 0,
+        "untracked multi-region span returned nonzero CpuDirtyEpoch");
+
+  // Upload the full 3-region span so every region is tracked and clean.
+  tracker.ForEachUploadRange(
+      span_base, region_size * 3, false, [](uint64_t, uint64_t) noexcept {},
+      []() noexcept {});
+
+  const auto shard0_epoch = tracker.CpuDirtyEpoch(span_base, shard_size);
+  const auto shard1_epoch =
+      tracker.CpuDirtyEpoch(span_base + shard_size, shard_size);
+  const auto region0_epoch = tracker.CpuDirtyEpoch(span_base, region_size);
+  const auto multi_epoch = tracker.CpuDirtyEpoch(span_base, span_size);
+  Check(shard0_epoch != 0 && shard1_epoch != 0 && region0_epoch != 0 &&
+            multi_epoch != 0,
+        "tracked CpuDirtyEpoch returned 0");
+
+  // Dirtying a page in shard 0 must advance shard 0, region 0, and multi-region
+  // epochs, while leaving shard 1's epoch untouched.
+  tracker.MarkRegionAsCpuModified(span_base, page_size);
+  Check(tracker.CpuDirtyEpoch(span_base, shard_size) > shard0_epoch,
+        "shard 0 CpuDirtyEpoch did not advance");
+  Check(tracker.CpuDirtyEpoch(span_base + shard_size, shard_size) ==
+            shard1_epoch,
+        "shard 1 CpuDirtyEpoch changed on shard 0 write");
+  Check(tracker.CpuDirtyEpoch(span_base, region_size) > region0_epoch,
+        "full region CpuDirtyEpoch did not advance");
+  Check(tracker.CpuDirtyEpoch(span_base, span_size) > multi_epoch,
+        "multi-region CpuDirtyEpoch did not advance");
+
+  // Dirtying an interior full 4 MiB region must also advance the multi-region
+  // epoch.
+  const auto multi_epoch_after_shard0 =
+      tracker.CpuDirtyEpoch(span_base, span_size);
+  tracker.MarkRegionAsCpuModified(span_base + region_size, page_size);
+  Check(tracker.CpuDirtyEpoch(span_base, span_size) >
+            multi_epoch_after_shard0,
+        "multi-region CpuDirtyEpoch did not advance on interior region write");
+
+  // Verify GpuCleanEpoch advances when GPU-dirty pages are cleared via
+  // UnmarkRegionAsGpuModified and via ForEachDownloadRange<true>.
+  const auto gpu_clean_0 = Libs::Graphics::RegionManager::GpuCleanEpoch();
+  MarkGpuModified(tracker, span_base, page_size * 2);
+  tracker.UnmarkRegionAsGpuModified(span_base, page_size);
+  const auto gpu_clean_1 = Libs::Graphics::RegionManager::GpuCleanEpoch();
+  Check(gpu_clean_1 > gpu_clean_0,
+        "GpuCleanEpoch did not advance on UnmarkRegionAsGpuModified");
+
+  tracker.ForEachDownloadRange<true>(
+      span_base + page_size, page_size, [](uint64_t, uint64_t) noexcept {});
+  const auto gpu_clean_2 = Libs::Graphics::RegionManager::GpuCleanEpoch();
+  Check(gpu_clean_2 > gpu_clean_1,
+        "GpuCleanEpoch did not advance on ForEachDownloadRange<true>");
+
+  tracker.MarkRegionAsCpuModified(allocation_base, region_size * 4);
+  Release(memory);
+}
+
 [[noreturn]] void RunDeathCase(const char *name) {
   TrackerHarness harness;
   auto &tracker = harness.tracker;
@@ -1254,6 +1329,7 @@ int main(int argc, char **argv) {
   TestDownloadDoesNotSerializeDisjointRegion();
   TestGpuUnmarkUsesRegionMask();
   TestFullRegionGpuUnmarkBatching();
+  TestShardedCpuDirtyEpochs();
   TestFatalPaths();
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
   TestFaultOnProtectedStack();

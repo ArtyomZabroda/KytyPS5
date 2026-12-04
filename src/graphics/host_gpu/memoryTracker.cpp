@@ -82,14 +82,14 @@ bool MemoryTracker::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 
 void MemoryTracker::MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size) {
 	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-		std::scoped_lock lock(manager->lock);
+		RegionManager::ShardLockGuard lock(*manager, offset, bytes);
 		manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
 	});
 }
 
 void MemoryTracker::UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size) {
 	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-		std::scoped_lock lock(manager->lock);
+		RegionManager::ShardLockGuard lock(*manager, offset, bytes);
 		manager->ChangeState<DirtySource::Gpu, false>(offset, bytes);
 	});
 }

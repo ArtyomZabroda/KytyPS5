@@ -179,11 +179,45 @@ private:
 		uint64_t epoch = 0;
 	};
 	static constexpr uint32_t SYNCED_RANGE_BITS = 8;
+	static constexpr uint32_t PAGE_MEMO_BITS    = 12;
+	static constexpr uint32_t OBTAIN_MEMO_BITS  = 12;
+	static constexpr uint32_t WRITTEN_MEMO_BITS = 10;
+	static constexpr uint32_t ALL_PAGE_BITS =
+	    (1u << (CACHING_PAGESIZE / TRACKER_PAGE_SIZE)) - 1u;
+
+	struct PageMemo {
+		uint64_t page           = 0;
+		uint64_t buffer_epoch   = 0;
+		uint64_t cpu_epoch      = 0;
+		uint64_t buffer_address = 0;
+		BufferId id {};
+		uint32_t clean          = 0;
+	};
+	struct ObtainMemo {
+		uint64_t vaddr        = 0;
+		uint64_t size         = 0;
+		uint64_t buffer_epoch = 0;
+		uint64_t cpu_epoch    = 0;
+		uint64_t offset       = 0;
+		BufferId id {};
+	};
+	struct WrittenMemo {
+		uint64_t vaddr        = 0;
+		uint64_t size         = 0;
+		uint64_t buffer_epoch = 0;
+		uint64_t cpu_epoch    = 0;
+		uint64_t gpu_epoch    = 0;
+		BufferId id {};
+	};
 
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};
 	std::array<SyncedRange, 1u << SYNCED_RANGE_BITS>  m_synced_ranges {};
-	uint64_t                                          m_draw_window = 0;
-	uint64_t                                          m_sync_epoch  = 1;
+	std::array<PageMemo, 1u << PAGE_MEMO_BITS>        m_page_memo {};
+	std::array<ObtainMemo, 1u << OBTAIN_MEMO_BITS>    m_obtain_memo {};
+	std::array<WrittenMemo, 1u << WRITTEN_MEMO_BITS>  m_written_memo {};
+	uint64_t                                          m_draw_window      = 0;
+	uint64_t                                          m_sync_epoch       = 1;
+	uint64_t                                          m_buffer_set_epoch = 1;
 	TextureCache&                                     m_texture_cache;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t m_trigger_gc_memory  = 1ull * 1024 * 1024 * 1024;

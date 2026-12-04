@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <utility>
@@ -20,7 +21,9 @@
 #undef MemoryBarrier
 #elif defined(__APPLE__)
 #include <pthread.h>
+#include <sched.h>
 #elif defined(__linux__)
+#include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -31,17 +34,27 @@ class TrackingSpinLock final {
 public:
 	void lock() noexcept {
 		const auto thread = CurrentThread();
+		uint32_t   spins  = 0;
 		while (m_lock.test_and_set(std::memory_order_acquire)) {
 			EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
 			// Wait on reads, so the holder's cache line is not written until the lock is free.
 			while (m_lock.test(std::memory_order_relaxed)) {
+				if (spins < SPINS_BEFORE_YIELD) {
+					spins++;
 #if defined(__x86_64__) || defined(_M_X64)
-				_mm_pause();
+					_mm_pause();
 #elif defined(_M_ARM64)
-				__yield();
+					__yield();
 #elif defined(__aarch64__)
-				asm volatile("yield");
+					asm volatile("yield");
 #endif
+				} else {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+					SwitchToThread();
+#else
+					sched_yield();
+#endif
+				}
 			}
 		}
 		m_owner.store(thread, std::memory_order_relaxed);
@@ -53,6 +66,7 @@ public:
 	}
 
 private:
+	static constexpr uint32_t SPINS_BEFORE_YIELD = 256;
 	static uint32_t CurrentThread() noexcept {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		return GetCurrentThreadId();
@@ -77,12 +91,63 @@ static_assert(std::atomic_uint32_t::is_always_lock_free);
 
 class RegionManager final {
 public:
+	class ShardLockGuard final {
+	public:
+		ShardLockGuard(RegionManager& manager, uint64_t offset, uint64_t size) noexcept
+		    : m_manager(manager), m_offset(offset), m_size(size) {
+			m_manager.LockShards(m_offset, m_size);
+		}
+		~ShardLockGuard() { m_manager.UnlockShards(m_offset, m_size); }
+
+		KYTY_CLASS_NO_COPY(ShardLockGuard);
+
+	private:
+		RegionManager& m_manager;
+		uint64_t       m_offset;
+		uint64_t       m_size;
+	};
+
 	RegionManager(PageManager& page_manager, uint64_t cpu_addr)
 	    : m_page_manager(page_manager), m_cpu_addr(cpu_addr) {
 		m_cpu_dirty.Fill();
+		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 	}
 
 	KYTY_CLASS_NO_COPY(RegionManager);
+
+	[[nodiscard]] static uint64_t CpuDirtyEpoch() noexcept {
+		return s_cpu_dirty_epoch.load(std::memory_order_acquire);
+	}
+
+	[[nodiscard]] static uint64_t GpuCleanEpoch() noexcept {
+		return s_gpu_clean_epoch.load(std::memory_order_acquire);
+	}
+
+	[[nodiscard]] uint64_t ShardCpuDirtyEpoch(uint64_t offset, uint64_t size) const noexcept {
+		if (offset == 0 && size == TRACKER_REGION_SIZE) {
+			return m_region_cpu_dirty_epoch.load(std::memory_order_acquire);
+		}
+		const auto [first, last] = GetShardRange(offset, size);
+		uint64_t epoch = 0;
+		for (size_t s = first; s < last; ++s) {
+			epoch += m_shards[s].cpu_dirty_epoch.load(std::memory_order_acquire);
+		}
+		return epoch;
+	}
+
+	void LockShards(uint64_t offset, uint64_t size) noexcept {
+		const auto [first, last] = GetShardRange(offset, size);
+		for (size_t s = first; s < last; ++s) {
+			m_shards[s].lock.lock();
+		}
+	}
+
+	void UnlockShards(uint64_t offset, uint64_t size) noexcept {
+		const auto [first, last] = GetShardRange(offset, size);
+		for (size_t s = last; s > first; --s) {
+			m_shards[s - 1].lock.unlock();
+		}
+	}
 
 	template <DirtySource source>
 	[[nodiscard]] bool IsModified(uint64_t offset, uint64_t size) const {
@@ -106,8 +171,25 @@ public:
 			bits.UnsetRange(start, end);
 		}
 		if constexpr (source == DirtySource::Cpu) {
+			if constexpr (enable) {
+				const auto first_shard = start / TRACKER_SHARD_PAGES;
+				const auto last_shard  = (end - 1) / TRACKER_SHARD_PAGES + 1;
+				for (size_t s = first_shard; s < last_shard; ++s) {
+					m_shards[s].cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
+				}
+				m_region_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
+				s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
+			}
 			UpdateProtection<!enable, false>(changed);
 		} else {
+			if constexpr (!enable) {
+				const auto first_shard = start / TRACKER_SHARD_PAGES;
+				const auto last_shard  = (end - 1) / TRACKER_SHARD_PAGES + 1;
+				for (size_t s = first_shard; s < last_shard; ++s) {
+					m_shards[s].gpu_clean_epoch.fetch_add(1, std::memory_order_acq_rel);
+				}
+				s_gpu_clean_epoch.fetch_add(1, std::memory_order_acq_rel);
+			}
 			UpdateProtection<enable, true>(changed);
 		}
 	}
@@ -125,6 +207,12 @@ public:
 			if constexpr (source == DirtySource::Cpu) {
 				UpdateProtection<true, false>(mask);
 			} else {
+				const auto first_shard = start / TRACKER_SHARD_PAGES;
+				const auto last_shard  = (end - 1) / TRACKER_SHARD_PAGES + 1;
+				for (size_t s = first_shard; s < last_shard; ++s) {
+					m_shards[s].gpu_clean_epoch.fetch_add(1, std::memory_order_acq_rel);
+				}
+				s_gpu_clean_epoch.fetch_add(1, std::memory_order_acq_rel);
 				UpdateProtection<false, true>(mask);
 			}
 		}
@@ -133,9 +221,13 @@ public:
 		}
 	}
 
-	TrackingSpinLock lock;
-
 private:
+	struct alignas(64) Shard {
+		TrackingSpinLock      lock;
+		std::atomic<uint64_t> cpu_dirty_epoch {1};
+		std::atomic<uint64_t> gpu_clean_epoch {1};
+	};
+
 	// CPU-dirty pages are not write-watched; GPU-dirty pages are read-watched.
 	template <bool track, bool is_read>
 	void UpdateProtection(RegionBits& changed) {
@@ -167,10 +259,19 @@ private:
 		        static_cast<size_t>((offset + size + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE)};
 	}
 
-	PageManager& m_page_manager;
-	uint64_t     m_cpu_addr = 0;
-	RegionBits   m_cpu_dirty;
-	RegionBits   m_gpu_dirty;
+	[[nodiscard]] static std::pair<size_t, size_t> GetShardRange(uint64_t offset, uint64_t size) {
+		const auto [start, end] = GetPageRange(offset, size);
+		return {start / TRACKER_SHARD_PAGES, (end - 1) / TRACKER_SHARD_PAGES + 1};
+	}
+
+	PageManager&                           m_page_manager;
+	uint64_t                               m_cpu_addr = 0;
+	RegionBits                             m_cpu_dirty;
+	RegionBits                             m_gpu_dirty;
+	std::array<Shard, TRACKER_REGION_SHARDS> m_shards {};
+	std::atomic<uint64_t>                  m_region_cpu_dirty_epoch {1};
+	inline static std::atomic<uint64_t>    s_cpu_dirty_epoch {1};
+	inline static std::atomic<uint64_t>    s_gpu_clean_epoch {1};
 };
 
 } // namespace Libs::Graphics

@@ -24,6 +24,27 @@ public:
 
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] uint64_t CpuDirtyEpoch(uint64_t vaddr, uint64_t size) const noexcept {
+		if (size == 0 || size > TRACKER_ADDRESS_SIZE || vaddr > TRACKER_ADDRESS_SIZE - size) {
+			return 0;
+		}
+		uint64_t epoch     = 0;
+		uint64_t remaining = size;
+		uint64_t index     = vaddr / TRACKER_REGION_SIZE;
+		uint64_t offset    = vaddr % TRACKER_REGION_SIZE;
+		while (remaining != 0) {
+			const auto  bytes   = std::min(TRACKER_REGION_SIZE - offset, remaining);
+			const auto* manager = m_regions[index].load(std::memory_order_acquire);
+			if (manager == nullptr) {
+				return 0;
+			}
+			epoch += manager->ShardCpuDirtyEpoch(offset, bytes);
+			remaining -= bytes;
+			offset = 0;
+			index++;
+		}
+		return epoch;
+	}
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
 	// Removes protection from a range and flushes GPU-owned data when required.
@@ -35,7 +56,7 @@ public:
 				// Perform both the GPU modification check and CPU state change with the lock in
 				// case the GPU thread is racing to mark the page modified. If a flush is needed,
 				// on_flush performs the CPU state change.
-				std::scoped_lock lock(manager->lock);
+				RegionManager::ShardLockGuard lock(*manager, offset, bytes);
 				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
 					return true;
 				}
@@ -61,7 +82,7 @@ public:
 	void ForEachDownloadRange(uint64_t vaddr, uint64_t size, Func&& func) {
 		static_assert(std::is_nothrow_invocable_v<Func&, uint64_t, uint64_t>);
 		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-			std::scoped_lock lock(manager->lock);
+			RegionManager::ShardLockGuard lock(*manager, offset, bytes);
 			manager->ForEachModifiedRange<DirtySource::Gpu, false>(offset, bytes, func);
 			if constexpr (clear) {
 				manager->ChangeState<DirtySource::Gpu, false>(offset, bytes);
@@ -78,10 +99,10 @@ public:
 			if (!is_written && !manager->IsModified<DirtySource::Cpu>(offset, bytes)) {
 				return;
 			}
-			manager->lock.lock();
+			manager->LockShards(offset, bytes);
 			manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
 			if (!is_written) {
-				manager->lock.unlock();
+				manager->UnlockShards(offset, bytes);
 			}
 		});
 		upload_func();
@@ -89,7 +110,7 @@ public:
 			Iterate<false>(vaddr, size,
 			               [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 				               manager->ChangeState<DirtySource::Gpu, true>(offset, bytes);
-				               manager->lock.unlock();
+				               manager->UnlockShards(offset, bytes);
 			               });
 		}
 	}
