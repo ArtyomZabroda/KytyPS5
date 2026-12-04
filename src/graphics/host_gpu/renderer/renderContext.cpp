@@ -157,16 +157,30 @@ void RenderContext::UnmapMemoryRanges(Ranges ranges) {
 		EXIT("unsupported memory unmap from an asynchronous GPU completion\n");
 	}
 	const auto unmap = [this, ranges] {
-		if (m_command_scheduler.Active() &&
-		    std::ranges::any_of(ranges, [this](const auto& range) {
-			    const auto& [vaddr, size] = range;
-			    return m_buffer_cache.IsRegionRegistered(vaddr, size) ||
-			           m_texture_cache.IsRegionRegistered(vaddr, size) ||
-			           m_command_scheduler.HasPendingPriorityOperations(GuestRange{.address = vaddr, .size = size});
-		    })) {
-			const auto tick = m_command_scheduler.CurrentTick();
-			m_command_scheduler.Finish();
-			m_command_scheduler.WaitPriorityOperations(tick);
+		if (m_command_scheduler.Active()) {
+			uint64_t resource_tick = 0;
+			uint64_t priority_tick = 0;
+			for (const auto& [vaddr, size]: ranges) {
+				resource_tick = std::max(resource_tick, m_buffer_cache.LastGpuTickInRegion(vaddr, size));
+				resource_tick = std::max(resource_tick, m_texture_cache.LastGpuTickInRegion(vaddr, size));
+				priority_tick = std::max(
+				    priority_tick, m_command_scheduler.PendingPriorityOperationTick(
+				                       GuestRange {.address = vaddr, .size = size}));
+			}
+			const uint64_t wait_tick = std::max(resource_tick, priority_tick);
+			if (wait_tick != 0) {
+				m_command_scheduler.GetMasterSemaphore().Refresh();
+				if (!m_command_scheduler.IsFree(wait_tick)) {
+					if (wait_tick == m_command_scheduler.CurrentTick()) {
+						m_command_scheduler.Finish();
+					} else {
+						m_command_scheduler.Wait(wait_tick);
+					}
+				}
+				if (priority_tick != 0) {
+					m_command_scheduler.WaitPriorityOperations(priority_tick);
+				}
+			}
 		}
 		m_host_invalidate_epoch.fetch_add(1, std::memory_order_relaxed);
 		m_unmap_epoch.fetch_add(1, std::memory_order_relaxed);

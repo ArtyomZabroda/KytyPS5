@@ -116,7 +116,8 @@ void BufferCache::ChangeRegister(BufferId id) {
 	if constexpr (insert) {
 		m_buffers.emplace(buffer.CpuAddress(), id);
 		m_total_used_memory += buffer.Size();
-		buffer.lru_id = m_lru_cache.Insert(id, m_gc_tick);
+		buffer.lru_id        = m_lru_cache.Insert(id, m_gc_tick);
+		buffer.last_gpu_tick = m_scheduler.CurrentTick();
 		std::vector<vk::DeviceAddress> addresses;
 		addresses.reserve(size_pages);
 		for (uint64_t i = 0; i < size_pages; ++i) {
@@ -135,8 +136,9 @@ void BufferCache::ChangeRegister(BufferId id) {
 	}
 }
 
-void BufferCache::TouchBuffer(const Buffer& buffer) {
+void BufferCache::TouchBuffer(Buffer& buffer) {
 	m_lru_cache.Touch(buffer.lru_id, m_gc_tick);
+	buffer.last_gpu_tick = m_scheduler.CurrentTick();
 }
 
 void BufferCache::DeleteBuffer(BufferId id) {
@@ -437,6 +439,10 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
                                std::span<vk::BufferCopy> copies, uint64_t total_size) {
 	if (copies.empty()) {
 		return;
+	}
+	const auto tick = m_scheduler.CurrentTick();
+	for (const auto& upload: uploads) {
+		upload.buffer->last_gpu_tick = tick;
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, total_size);
 
@@ -775,6 +781,24 @@ bool BufferCache::IsRegionRegistered(uint64_t vaddr, uint64_t size) {
 	}
 	const auto& [address, id] = *std::prev(candidate);
 	return address + m_slot_buffers[id].Size() > vaddr;
+}
+
+uint64_t BufferCache::LastGpuTickInRegion(uint64_t vaddr, uint64_t size) {
+	if (!GuestRange {vaddr, size}.Valid()) {
+		EXIT("BufferCache: invalid registered-region query\n");
+	}
+	uint64_t max_tick = 0;
+	auto     it       = m_buffers.upper_bound(vaddr);
+	if (it != m_buffers.begin()) {
+		--it;
+	}
+	for (; it != m_buffers.end() && it->first < vaddr + size; ++it) {
+		const auto& buffer = m_slot_buffers[it->second];
+		if (buffer.CpuAddress() + buffer.Size() > vaddr) {
+			max_tick = std::max(max_tick, buffer.last_gpu_tick);
+		}
+	}
+	return max_tick;
 }
 
 void BufferCache::MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) {

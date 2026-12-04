@@ -224,8 +224,9 @@ void TextureCache::RegisterImage(ImageId id) {
 	ForEachPage(data.address, data.size, [this, &entry](uint64_t page) {
 		m_image_page_table[page].entries.push_back(entry);
 	});
-	image.registered = true;
-	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
+	image.registered    = true;
+	image.lru_id        = m_lru_cache.Insert(id, m_gc_tick);
+	image.last_gpu_tick = m_scheduler.CurrentTick();
 	m_resolve_cache.Invalidate();
 	m_total_used_memory += image.AccountedSize();
 }
@@ -289,6 +290,7 @@ void TextureCache::FreeImage(ImageId id) {
 void TextureCache::TouchImage(Image& image) {
 	if (image.registered) {
 		m_lru_cache.Touch(image.lru_id, m_gc_tick);
+		image.last_gpu_tick = m_scheduler.CurrentTick();
 	}
 }
 
@@ -2107,6 +2109,15 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 		return true;
 	});
 	return registered;
+}
+
+uint64_t TextureCache::LastGpuTickInRegion(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_lock};
+	uint64_t         max_tick = 0;
+	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		max_tick = std::max(max_tick, image.last_gpu_tick);
+	});
+	return max_tick;
 }
 
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {

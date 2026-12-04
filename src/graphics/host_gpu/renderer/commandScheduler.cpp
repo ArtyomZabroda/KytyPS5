@@ -264,12 +264,20 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 }
 
 bool CommandScheduler::HasPendingPriorityOperations(std::optional<GuestRange> range) {
+	return PendingPriorityOperationTick(range) != 0;
+}
+
+uint64_t CommandScheduler::PendingPriorityOperationTick(std::optional<GuestRange> range) {
 	std::lock_guard lock(m_operation_mutex);
 	if (!range) {
-		return !m_priority_operations.empty() || m_priority_active_tick != 0;
+		uint64_t max_tick = m_priority_active_tick;
+		for (const auto& operation: m_priority_operations) {
+			max_tick = std::max(max_tick, operation.tick);
+		}
+		return max_tick;
 	}
 	if (range->size == 0) {
-		return false;
+		return 0;
 	}
 	const auto overlaps = [&range](const std::optional<GuestRange>& affected) {
 		if (!affected.has_value()) {
@@ -278,10 +286,14 @@ bool CommandScheduler::HasPendingPriorityOperations(std::optional<GuestRange> ra
 		return affected->size != 0 && affected->address < range->End() &&
 		       range->address < affected->End();
 	};
-	return (m_priority_active_tick != 0 && overlaps(m_priority_active_range)) ||
-	       std::ranges::any_of(m_priority_operations, [&](const PendingOperation& operation) {
-		       return overlaps(operation.affected_range);
-	       });
+	uint64_t max_tick =
+	    (m_priority_active_tick != 0 && overlaps(m_priority_active_range)) ? m_priority_active_tick : 0;
+	for (const auto& operation: m_priority_operations) {
+		if (overlaps(operation.affected_range)) {
+			max_tick = std::max(max_tick, operation.tick);
+		}
+	}
+	return max_tick;
 }
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {

@@ -46,6 +46,7 @@ public:
 	void                      DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
 	                                                 std::optional<GuestRange> range = std::nullopt);
 	[[nodiscard]] bool        HasPendingPriorityOperations(std::optional<GuestRange> range = std::nullopt);
+	[[nodiscard]] uint64_t    PendingPriorityOperationTick(std::optional<GuestRange> range = std::nullopt);
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
