@@ -554,11 +554,53 @@ HostStats HostStatsSampler::Sample() {
 			}
 			const double percent =
 			    static_cast<double>(thread.cpu_ns - before) / 1e9 / elapsed * 100.0;
-			stats.busiest_threads.push_back(
-			    {thread.name.empty() ? "thread " + std::to_string(id) : thread.name, percent});
+			auto domain = Thread::ClassifyThreadDomain(id);
+			if (domain == Thread::ThreadDomain::Other) {
+				if (thread.name == "Thread_Gpu") {
+					domain = Thread::ThreadDomain::GpuPrimary;
+				} else if (thread.name == "Thread_VkRecord") {
+					domain = Thread::ThreadDomain::GpuWorker;
+				}
+			}
+
+			auto accumulate = [percent](DomainCpuUsage& usage) {
+				usage.cores_used += percent / 100.0;
+				if (percent >= 5.0) {
+					++usage.active_threads;
+				}
+				if (percent >= 50.0) {
+					++usage.busy_threads;
+				}
+			};
+			switch (domain) {
+				case Thread::ThreadDomain::GpuPrimary: accumulate(stats.cpu_gpu_primary); break;
+				case Thread::ThreadDomain::GpuWorker: accumulate(stats.cpu_gpu_workers); break;
+				case Thread::ThreadDomain::Guest: accumulate(stats.cpu_guest); break;
+				case Thread::ThreadDomain::Background:
+				case Thread::ThreadDomain::Other: accumulate(stats.cpu_other); break;
+			}
+
+			ThreadUsage entry {
+			    id,
+			    thread.name.empty() ? "thread " + std::to_string(id) : thread.name,
+			    percent,
+			    domain,
+			};
+			if (domain == Thread::ThreadDomain::GpuPrimary ||
+			    domain == Thread::ThreadDomain::GpuWorker) {
+				stats.busiest_gpu_threads.push_back(std::move(entry));
+			} else {
+				stats.busiest_threads.push_back(std::move(entry));
+			}
 		}
-		std::sort(stats.busiest_threads.begin(), stats.busiest_threads.end(),
-		          [](const auto& a, const auto& b) { return a.cpu_percent > b.cpu_percent; });
+		auto by_cpu_desc = [](const auto& a, const auto& b) {
+			return a.cpu_percent > b.cpu_percent;
+		};
+		std::sort(stats.busiest_gpu_threads.begin(), stats.busiest_gpu_threads.end(), by_cpu_desc);
+		if (stats.busiest_gpu_threads.size() > 3) {
+			stats.busiest_gpu_threads.resize(3);
+		}
+		std::sort(stats.busiest_threads.begin(), stats.busiest_threads.end(), by_cpu_desc);
 		if (stats.busiest_threads.size() > BUSIEST_THREADS) {
 			stats.busiest_threads.resize(BUSIEST_THREADS);
 		}

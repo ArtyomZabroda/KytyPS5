@@ -3,6 +3,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
+#include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "imgui.h"
 #include "kernel/memory.h"
@@ -133,6 +134,7 @@ struct Snapshot {
 	uint64_t                            shader_compile_peak_ns  = 0;
 	uint64_t                            pipeline_create_peak_ns = 0;
 	Common::HostStats                   host;
+	Common::Thread::CoreSchedulerStats  scheduler;
 	std::optional<uint64_t>             device_memory;
 	uint64_t                            device_budget = 0;
 	std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
@@ -177,6 +179,7 @@ bool GuestStalled(Clock::time_point now) {
 // the present path. While the guest stops flipping (loading screens), ask for one repaint per
 // interval.
 void SamplerThread(const std::stop_token& stop) {
+	Common::Thread::ScopedHostThreadRole role(Common::Thread::HostThreadRole::HostBackground);
 	std::optional<Common::HostStatsSampler> sampler;
 	uint64_t                                sampled_generation = 0;
 	std::unique_lock                        lock(g_host_mutex);
@@ -486,6 +489,7 @@ void Refresh(Snapshot& shown, const GraphicContext& graphics, Clock::time_point 
 			shown.host = g_host_stats;
 		}
 	}
+	shown.scheduler  = Common::Thread::GetCoreSchedulerStats();
 	shown.heap_count = graphics.GetHeapUsage(shown.heaps);
 	shown.device_memory =
 	    graphics.CanReportMemoryUsage() ? std::optional<uint64_t>(0) : std::nullopt;
@@ -508,13 +512,23 @@ void DrawCompact(const Snapshot& shown) {
 	if (!ImGui::BeginTable("##performance", 2, TABLE_FLAGS)) {
 		return;
 	}
-	const auto& host = shown.host;
+	const auto& host      = shown.host;
+	const auto& scheduler = shown.scheduler;
 	if (shown.max_frame_ms > 0.0) {
 		Row("Worst frame", Fmt("%.1f ms", shown.max_frame_ms), FrameTimeColor(shown.max_frame_ms));
 	}
-	Row("CPU", host.process_cpu_percent
-	               ? Fmt("%.0f%%  of %u threads", *host.process_cpu_percent, host.logical_cores)
-	               : std::string("n/a"));
+	if (host.process_cpu_percent) {
+		const double cores_used = *host.process_cpu_percent * host.logical_cores / 100.0;
+		const double gpu_t_pct  = host.cpu_gpu_primary.cores_used * 100.0;
+		if (gpu_t_pct > 0.0 || scheduler.gpu_budget > 0) {
+			Row("CPU", Fmt("%.0f%% (%.1f/%ut)  GPU-t %.0f%%", *host.process_cpu_percent,
+			               cores_used, host.logical_cores, gpu_t_pct));
+		} else {
+			Row("CPU", Fmt("%.0f%%  of %u threads", *host.process_cpu_percent, host.logical_cores));
+		}
+	} else {
+		Row("CPU", std::string("n/a"));
+	}
 	Row("GPU", Percent(host.gpu_percent));
 	GpuActivityRows(shown);
 	CompilationRows(shown);
@@ -565,6 +579,7 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 		ImGui::EndTable();
 	}
 	if (BeginSection("CPU")) {
+		const auto& scheduler = shown.scheduler;
 		Row("Emulator",
 		    host.process_cpu_percent
 		        ? Fmt("%.0f%% of %u threads  (%.1f cores)", *host.process_cpu_percent,
@@ -573,16 +588,77 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 		Row("Machine", Percent(host.system_cpu_percent),
 		    host.system_cpu_percent ? std::optional(LevelColor(*host.system_cpu_percent, 70, 90))
 		                            : std::nullopt);
+
+		const double gpu_primary_pct = host.cpu_gpu_primary.cores_used * 100.0;
+		const int    worker_cap      = std::max(1, scheduler.gpu_worker_logical);
+		const int    guest_cap       = std::max(1, scheduler.guest_logical);
+		const double worker_sat_pct  = host.cpu_gpu_workers.cores_used / worker_cap * 100.0;
+		const double guest_sat_pct   = host.cpu_guest.cores_used / guest_cap * 100.0;
+
+		if (gpu_primary_pct >= 80.0) {
+			Row("Bottleneck", "GPU thread", gpu_primary_pct >= 90.0 ? BAD : MEDIUM);
+		} else if (host.cpu_gpu_workers.cores_used >= 0.70 * worker_cap) {
+			Row("Bottleneck", "GPU workers", MEDIUM);
+		} else if (host.cpu_guest.cores_used >= 0.75 * guest_cap && gpu_primary_pct < 55.0) {
+			Row("Bottleneck", "Guest CPU", MEDIUM);
+		} else {
+			Row("Bottleneck", "Balanced", GOOD);
+		}
+
+		if (scheduler.gpu_budget > 0) {
+			Row("Core layout",
+			    Fmt("GPU %d/%dp (%s%dt+%dt) | Guest %dt", scheduler.gpu_budget,
+			        scheduler.gpu_budget_max, scheduler.gpu_shares_primary_smt ? "SMT " : "",
+			        scheduler.gpu_primary_logical, scheduler.gpu_worker_logical,
+			        scheduler.guest_logical));
+		}
+
+		Row("GPU thread",
+		    Fmt("%.0f%%  (%.1f/%dt%s)", gpu_primary_pct, host.cpu_gpu_primary.cores_used,
+		        std::max(1, scheduler.gpu_primary_logical),
+		        scheduler.gpu_shares_primary_smt ? ", SMT" : ""),
+		    LevelColor(gpu_primary_pct, 75, 90));
+		Row("GPU workers",
+		    Fmt("%.0f%%  (%.1f/%dt, %d act)", worker_sat_pct, host.cpu_gpu_workers.cores_used,
+		        worker_cap, host.cpu_gpu_workers.active_threads),
+		    LevelColor(worker_sat_pct, 65, 85));
+		Row("Guest pool",
+		    Fmt("%.0f%%  (%.1f/%dt, %d busy)", guest_sat_pct, host.cpu_guest.cores_used,
+		        guest_cap, host.cpu_guest.busy_threads),
+		    LevelColor(guest_sat_pct, 75, 92));
+
 		if (host.thread_count) {
 			Row("Host threads", Fmt("%u", *host.thread_count));
 		}
-		for (const auto& thread: host.busiest_threads) {
-			Row(Fmt("  %.24s", thread.name.c_str()).c_str(),
+
+		const auto draw_thread_row = [&](const char* tag, const Common::ThreadUsage& thread) {
+			const auto label = Fmt("  %s %.18s", tag, thread.name.c_str());
+			Row(label.c_str(),
 			    shown.frame_count > 0 && shown.fps > 0.0
 			        ? Fmt("%.0f%%  ~%.1f ms/frame", thread.cpu_percent,
 			              thread.cpu_percent * 10.0 / shown.fps)
 			        : Fmt("%.0f%%  n/a ms/frame", thread.cpu_percent),
 			    LevelColor(thread.cpu_percent, 70, 95));
+		};
+
+		const size_t gpu_show = std::min<size_t>(host.busiest_gpu_threads.size(), 2);
+		for (size_t i = 0; i < gpu_show; ++i) {
+			const auto& thread = host.busiest_gpu_threads[i];
+			const char* tag    = thread.domain == Common::Thread::ThreadDomain::GpuPrimary
+			                         ? "[GPU]"
+			                         : "[VkW]";
+			draw_thread_row(tag, thread);
+		}
+		const size_t other_show = std::min<size_t>(host.busiest_threads.size(), 3);
+		for (size_t i = 0; i < other_show; ++i) {
+			const auto& thread = host.busiest_threads[i];
+			const char* tag    = "[Host]";
+			if (thread.domain == Common::Thread::ThreadDomain::Guest) {
+				tag = "[Guest]";
+			} else if (thread.domain == Common::Thread::ThreadDomain::Background) {
+				tag = "[Bg]";
+			}
+			draw_thread_row(tag, thread);
 		}
 		if (host.context_switches_per_s) {
 			Row("Context switches", Fmt("%.0f/s", *host.context_switches_per_s));

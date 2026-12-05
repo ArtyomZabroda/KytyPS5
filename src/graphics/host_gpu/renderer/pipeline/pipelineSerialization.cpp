@@ -3,6 +3,7 @@
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
 #include "common/stringUtils.h"
+#include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
@@ -102,6 +103,7 @@ void ShaderStoreWriter::Open(const std::filesystem::path& path, std::span<const 
 
 ShaderStoreWriter::ShaderStoreWriter() {
 	m_thread = std::jthread([this](std::stop_token stop) {
+		Common::Thread::ScopedHostThreadRole role(Common::Thread::HostThreadRole::HostBackground);
 		std::unique_lock lock(m_mutex);
 		// Once stop is requested the wait returns false only when the queue is empty.
 		while (m_ready.wait(lock, stop, [this] { return !m_jobs.empty(); })) {

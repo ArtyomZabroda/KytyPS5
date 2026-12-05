@@ -4,88 +4,790 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono> // IWYU pragma: keep
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 
 #ifdef __linux__
 #include <fstream>
-#include <map>
 #include <sched.h>
 #include <string>
-
-struct CoreReservation {
-	cpu_set_t allowed {};
-	cpu_set_t cpus {};
-	int       first = -1;
-};
-
-// Threads inherit affinity, so the calling thread and every thread it starts later leave the core.
-static const CoreReservation& GetCoreReservation() {
-	static const auto reservation = []() -> CoreReservation {
-		const char* no_reserve = std::getenv("KYTY_NO_RESERVE_GPU_CORE");
-		if (no_reserve != nullptr && std::strcmp(no_reserve, "1") == 0) {
-			return {};
-		}
-		cpu_set_t allowed {};
-		if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
-			return {};
-		}
-		struct Core {
-			cpu_set_t cpus {};
-			int       lowest      = CPU_SETSIZE;
-			unsigned  performance = 0;
-			unsigned  frequency   = 0;
-		};
-		// Keyed by the first CPU of the core's sibling list, which can lie outside the affinity.
-		std::map<int, Core> cores;
-		for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
-			if (!CPU_ISSET(cpu, &allowed)) {
-				continue;
-			}
-			const auto path  = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/";
-			int        first = 0;
-			if (!(std::ifstream(path + "topology/thread_siblings_list") >> first)) {
-				return {};
-			}
-			auto& core = cores[first];
-			CPU_SET(cpu, &core.cpus);
-			core.lowest = std::min(core.lowest, cpu);
-			std::ifstream(path + "acpi_cppc/highest_perf") >> core.performance;
-			std::ifstream(path + "cpufreq/cpuinfo_max_freq") >> core.frequency;
-		}
-		// Reserve 1 core on 6+ core CPUs so Thread_Gpu/Thread_VkRecord are isolated from guest spin-waits.
-		if (cores.size() < 6) {
-			return {};
-		}
-		// The highest performance, then frequency, then the last core; core 0 serves interrupts.
-		const auto best = std::ranges::max_element(cores, {}, [](const auto& entry) {
-			return std::tuple(entry.second.performance, entry.second.frequency, entry.first);
-		});
-		// Without either value the fastest core is unknown.
-		if (best->second.performance == 0 && best->second.frequency == 0) {
-			return {};
-		}
-		cpu_set_t others {};
-		CPU_XOR(&others, &allowed, &best->second.cpus);
-		if (sched_setaffinity(0, sizeof(others), &others) != 0) {
-			return {};
-		}
-		return {allowed, best->second.cpus, best->second.lowest};
-	}();
-	return reservation;
-}
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
 // IWYU pragma: no_include <winbase.h>
-
 #include <bitset>
-#include <vector>
+#endif
+
+namespace Common {
+
+namespace {
+
+constexpr int      GUEST_CPU_COUNT  = 13;
+constexpr uint64_t GUEST_CPU_MASK   = (1ull << GUEST_CPU_COUNT) - 1;
+constexpr uint64_t GUEST_CORE6_MASK = 1ull << 12;
+
+int CountLogicalCpus(const std::vector<Thread::PhysicalCoreInfo>& cores) {
+	int total = 0;
+	for (const auto& c: cores) {
+		total += static_cast<int>(c.siblings.size());
+	}
+	return total;
+}
+
+std::vector<size_t> RankCores(const std::vector<Thread::PhysicalCoreInfo>& cores) {
+	std::vector<size_t> ranked(cores.size());
+	for (size_t i = 0; i < cores.size(); ++i) {
+		ranked[i] = i;
+	}
+	std::ranges::sort(ranked, [&](size_t a, size_t b) {
+		const auto& ca = cores[a];
+		const auto& cb = cores[b];
+		return std::tuple(!ca.is_efficiency_core, ca.performance, ca.frequency, ca.lowest_cpu) >
+		       std::tuple(!cb.is_efficiency_core, cb.performance, cb.frequency, cb.lowest_cpu);
+	});
+	return ranked;
+}
+
+int RecommendedGpuWorkerCountForCores(int p) {
+	if (p <= 4) {
+		return 1;
+	}
+	if (p <= 6) {
+		return 2;
+	}
+	if (p <= 8) {
+		return 3;
+	}
+	return std::min(6, std::max(4, p / 3));
+}
+
+} // namespace
+
+std::pair<int, int> Thread::ComputeGpuBudgetBounds(const std::vector<PhysicalCoreInfo>& cores,
+                                                   int active_gpu_workers) {
+	const int p = static_cast<int>(cores.size());
+	const int l = CountLogicalCpus(cores);
+	if (p < 4 || (p == 4 && l < 8)) {
+		return {0, 0};
+	}
+	const int workers = std::max(0, active_gpu_workers);
+	int       min_b   = 1;
+	int       max_b   = 1;
+	if (p == 4) {
+		min_b = 1;
+		max_b = workers >= 2 ? 2 : 1;
+	} else if (p <= 6) {
+		min_b = 1;
+		max_b = workers > 0 ? 2 : 1;
+	} else if (p <= 8) {
+		min_b = 1;
+		max_b = std::min(3, 1 + workers);
+	} else if (p <= 12) {
+		min_b = workers > 0 ? 2 : 1;
+		max_b = std::min(4, 1 + workers);
+	} else {
+		min_b = workers > 0 ? 2 : 1;
+		max_b = std::min(std::min(6, p - 7), 1 + workers);
+	}
+	max_b = std::max(1, max_b);
+	min_b = std::min(min_b, max_b);
+	return {min_b, max_b};
+}
+
+Thread::CoreAllocationPlan Thread::ComputeCoreAllocationPlan(
+    const std::vector<PhysicalCoreInfo>& cores, int requested_gpu_budget,
+    int active_gpu_workers) {
+	CoreAllocationPlan plan;
+	if (cores.empty()) {
+		return plan;
+	}
+
+	const auto [min_b, max_b] = ComputeGpuBudgetBounds(cores, active_gpu_workers);
+	plan.gpu_budget_min       = min_b;
+	plan.gpu_budget_max       = max_b;
+	const int budget          = std::clamp(requested_gpu_budget, min_b, max_b);
+	plan.active_gpu_budget    = budget;
+
+	const size_t      p = cores.size();
+	std::vector<bool> is_reserved(p, false);
+	int               primary_llc = 0;
+
+	if (budget >= 1) {
+		const auto          ranked      = RankCores(cores);
+		const size_t        primary_idx = ranked[0];
+		const PhysicalCoreInfo& primary = cores[primary_idx];
+		is_reserved[primary_idx]        = true;
+		primary_llc                     = primary.llc_id;
+
+		std::vector<size_t> worker_indices;
+		const int           needed_workers = budget - 1;
+		for (const size_t idx: ranked) {
+			if (static_cast<int>(worker_indices.size()) >= needed_workers) {
+				break;
+			}
+			if (!is_reserved[idx] && cores[idx].llc_id == primary_llc) {
+				is_reserved[idx] = true;
+				worker_indices.push_back(idx);
+			}
+		}
+		for (const size_t idx: ranked) {
+			if (static_cast<int>(worker_indices.size()) >= needed_workers) {
+				break;
+			}
+			if (!is_reserved[idx]) {
+				is_reserved[idx] = true;
+				worker_indices.push_back(idx);
+			}
+		}
+
+		if (budget == 1) {
+			if (active_gpu_workers > 0 && primary.siblings.size() >= 2) {
+				plan.gpu_primary_cpus.push_back(primary.siblings[0]);
+				plan.gpu_worker_cpus.push_back(primary.siblings[1]);
+				plan.gpu_shares_primary_smt = true;
+			} else {
+				plan.gpu_primary_cpus       = primary.siblings;
+				plan.gpu_worker_cpus        = primary.siblings;
+				plan.gpu_shares_primary_smt = false;
+			}
+		} else {
+			plan.gpu_primary_cpus       = primary.siblings;
+			plan.gpu_shares_primary_smt = false;
+			for (const size_t idx: worker_indices) {
+				plan.gpu_worker_cpus.insert(plan.gpu_worker_cpus.end(),
+				                            cores[idx].siblings.begin(),
+				                            cores[idx].siblings.end());
+			}
+		}
+	}
+
+	for (size_t i = 0; i < p; ++i) {
+		if (!is_reserved[i]) {
+			plan.guest_core_indices.push_back(i);
+		}
+	}
+	std::ranges::sort(plan.guest_core_indices, [&](size_t a, size_t b) {
+		return cores[a].lowest_cpu < cores[b].lowest_cpu;
+	});
+
+	if (budget >= 1) {
+		std::map<int, int> other_llc_p_counts;
+		for (const size_t idx: plan.guest_core_indices) {
+			if (!cores[idx].is_efficiency_core && cores[idx].llc_id != primary_llc) {
+				other_llc_p_counts[cores[idx].llc_id]++;
+			}
+		}
+		int preferred_guest_llc = -1;
+		int best_count          = 0;
+		for (const auto& [llc, cnt]: other_llc_p_counts) {
+			if (cnt >= 7 && cnt > best_count) {
+				best_count          = cnt;
+				preferred_guest_llc = llc;
+			}
+		}
+		if (preferred_guest_llc >= 0) {
+			std::ranges::stable_partition(plan.guest_core_indices, [&](size_t idx) {
+				return !cores[idx].is_efficiency_core && cores[idx].llc_id == preferred_guest_llc;
+			});
+		}
+	}
+
+	for (const size_t idx: plan.guest_core_indices) {
+		const auto& sibs = cores[idx].siblings;
+		plan.guest_all_cpus.insert(plan.guest_all_cpus.end(), sibs.begin(), sibs.end());
+	}
+
+	if (plan.guest_core_indices.size() >= 7 || plan.guest_core_indices.size() < 2) {
+		plan.guest_pool_cpus  = plan.guest_all_cpus;
+		plan.guest_core6_cpus = plan.guest_all_cpus;
+	} else {
+		const int core6_cpu = cores[plan.guest_core_indices.back()].siblings.back();
+		plan.guest_core6_cpus.push_back(core6_cpu);
+		for (const int cpu: plan.guest_all_cpus) {
+			if (cpu != core6_cpu) {
+				plan.guest_pool_cpus.push_back(cpu);
+			}
+		}
+		if (plan.guest_pool_cpus.empty()) {
+			plan.guest_pool_cpus = plan.guest_all_cpus;
+		}
+	}
+
+	for (const size_t idx: plan.guest_core_indices) {
+		if (cores[idx].is_efficiency_core) {
+			const auto& sibs = cores[idx].siblings;
+			plan.host_background_cpus.insert(plan.host_background_cpus.end(), sibs.begin(),
+			                                 sibs.end());
+		}
+	}
+	if (plan.host_background_cpus.empty()) {
+		plan.host_background_cpus = plan.guest_pool_cpus;
+	}
+
+	return plan;
+}
+
+int Thread::AdaptiveGpuBudgetController::Update(double gpu_primary_util,
+                                                double gpu_worker_util_cores, double guest_util,
+                                                int    gpu_worker_capacity_cores,
+                                                bool sharing_primary_smt, int current_budget,
+                                                int min_budget, int max_budget) {
+	const bool guest_has_headroom = guest_util < 0.65;
+	const bool smt_pressure =
+	    sharing_primary_smt &&
+	    ((guest_has_headroom && gpu_primary_util > 0.65 && gpu_worker_util_cores > 0.10) ||
+	     (gpu_primary_util > 0.75 && gpu_worker_util_cores > 0.25));
+	const bool worker_pressure =
+	    gpu_worker_capacity_cores > 0 &&
+	    gpu_worker_util_cores > 0.70 * static_cast<double>(gpu_worker_capacity_cores);
+	const bool scale_up_cond = current_budget < max_budget && (smt_pressure || worker_pressure);
+
+	const int  reduced_cap = std::max(1, gpu_worker_capacity_cores - 1);
+	const bool gpu_light   = gpu_primary_util < 0.60 &&
+	                       gpu_worker_util_cores < 0.30 * static_cast<double>(reduced_cap);
+	const bool guest_pressured_smt_relief =
+	    current_budget == min_budget + 1 && guest_util > 0.85 && gpu_worker_util_cores < 0.20;
+	const bool scale_down_cond =
+	    current_budget > min_budget && (gpu_light || guest_pressured_smt_relief);
+
+	if (scale_up_cond) {
+		++m_up_streak;
+		m_down_streak = 0;
+		if (m_up_streak >= 3) {
+			m_up_streak = 0;
+			return current_budget + 1;
+		}
+	} else if (scale_down_cond) {
+		++m_down_streak;
+		m_up_streak = 0;
+		if (m_down_streak >= 6) {
+			m_down_streak = 0;
+			return current_budget - 1;
+		}
+	} else {
+		m_up_streak   = 0;
+		m_down_streak = 0;
+	}
+	return current_budget;
+}
+
+#ifdef __linux__
+
+namespace {
+
+cpu_set_t BuildCpuSetFromList(const std::vector<int>& cpus) {
+	cpu_set_t set {};
+	for (const int cpu: cpus) {
+		if (cpu >= 0 && cpu < CPU_SETSIZE) {
+			CPU_SET(cpu, &set);
+		}
+	}
+	return set;
+}
+
+int LowestCpuInList(const std::vector<int>& cpus) {
+	if (cpus.empty()) {
+		return -1;
+	}
+	return *std::ranges::min_element(cpus);
+}
+
+void ApplyLowPriorityNice(uint64_t host_tid, Thread::GuestThreadTier tier, int guest_priority) {
+	if (tier != Thread::GuestThreadTier::Low || host_tid == 0) {
+		return;
+	}
+	const int clamped  = std::clamp(guest_priority, 701, 767);
+	const int nice_val = 5 + ((clamped - 701) * 5) / 66;
+	(void)setpriority(PRIO_PROCESS, static_cast<id_t>(host_tid), nice_val);
+}
+
+uint64_t ReadThreadCpuNs(pthread_t pt) {
+	clockid_t cid {};
+	if (pthread_getcpuclockid(pt, &cid) != 0) {
+		return 0;
+	}
+	timespec ts {};
+	if (clock_gettime(cid, &ts) != 0) {
+		return 0;
+	}
+	return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+uint64_t ReadProcessCpuNs() {
+	timespec ts {};
+	if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) {
+		return 0;
+	}
+	return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+class CoreScheduler {
+public:
+	static CoreScheduler& Instance() {
+		static CoreScheduler instance;
+		return instance;
+	}
+
+	~CoreScheduler() {
+		{
+			std::lock_guard lock(m_mutex);
+			m_stop_monitor = true;
+		}
+		m_cv.notify_all();
+		if (m_monitor_thread.joinable()) {
+			m_monitor_thread.join();
+		}
+	}
+
+	void Initialize() {
+		std::lock_guard lock(m_mutex);
+		(void)m_cores.size();
+	}
+
+	int RecommendedGpuWorkerCount() const {
+		std::lock_guard lock(m_mutex);
+		return RecommendedGpuWorkerCountForCores(static_cast<int>(m_cores.size()));
+	}
+
+	bool HasTopology() const {
+		std::lock_guard lock(m_mutex);
+		return !m_cores.empty();
+	}
+
+	void RestoreProcessAffinity() const {
+		std::lock_guard lock(m_mutex);
+		if (m_plan.active_gpu_budget > 0) {
+			sched_setaffinity(0, sizeof(m_allowed), &m_allowed);
+		}
+	}
+
+	int RegisterHostThread(uint64_t tid, pthread_t pt, Thread::HostThreadRole role) {
+		std::lock_guard lock(m_mutex);
+		if (m_cores.empty()) {
+			if (role == Thread::HostThreadRole::HostBackground && tid != 0) {
+				(void)setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 10);
+			}
+			return -1;
+		}
+		const bool inserted =
+		    m_host_threads
+		        .insert_or_assign(tid,
+		                          HostEntry {pt, role, ReadThreadCpuNs(pt)})
+		        .second;
+		if (role == Thread::HostThreadRole::GpuWorker && inserted) {
+			++m_active_gpu_workers;
+			RecomputePlanAndReapplyGpuUnlocked();
+		}
+		if (role == Thread::HostThreadRole::HostBackground && tid != 0) {
+			(void)setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 10);
+		}
+		ApplyHostAffinityUnlocked(pt, role);
+		if ((role == Thread::HostThreadRole::GpuPrimary ||
+		     role == Thread::HostThreadRole::GpuWorker) &&
+		    !m_monitor_started) {
+			const auto [min_b, max_b] =
+			    Thread::ComputeGpuBudgetBounds(m_cores, std::max(1, m_active_gpu_workers));
+			if (max_b > min_b) {
+				m_monitor_started = true;
+				m_monitor_thread  = std::thread([this] { MonitorLoop(); });
+			}
+		}
+		return AssignedCpuForRoleUnlocked(role);
+	}
+
+	void UnregisterHostThread(uint64_t tid, Thread::HostThreadRole role) {
+		std::lock_guard lock(m_mutex);
+		const auto      erased = m_host_threads.erase(tid);
+		if (role == Thread::HostThreadRole::GpuWorker && erased > 0 && m_active_gpu_workers > 0) {
+			--m_active_gpu_workers;
+			RecomputePlanAndReapplyGpuUnlocked();
+		}
+	}
+
+	int ApplyHostThreadOneShot(Thread::HostThreadRole role) {
+		std::lock_guard lock(m_mutex);
+		if (role == Thread::HostThreadRole::HostBackground) {
+			(void)setpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)), 10);
+		}
+		if (m_cores.empty()) {
+			return -1;
+		}
+		ApplyHostAffinityUnlocked(pthread_self(), role);
+		return AssignedCpuForRoleUnlocked(role);
+	}
+
+	void ApplyGuestThread(pthread_t pt, uint64_t host_tid, Thread::GuestThreadTier tier,
+	                      uint64_t guest_mask, int guest_priority, bool register_thread) {
+		std::lock_guard lock(m_mutex);
+		if (register_thread && host_tid != 0) {
+			m_guest_threads.insert_or_assign(
+			    host_tid, GuestEntry {pt, tier, guest_mask, guest_priority});
+		}
+		cpu_set_t cpuset {};
+		if (BuildGuestCpuSetUnlocked(tier, guest_mask, &cpuset)) {
+			pthread_setaffinity_np(pt, sizeof(cpuset), &cpuset);
+		}
+		ApplyLowPriorityNice(host_tid, tier, guest_priority);
+	}
+
+	void UnregisterGuest(uint64_t host_tid) {
+		if (host_tid == 0) {
+			return;
+		}
+		std::lock_guard lock(m_mutex);
+		m_guest_threads.erase(host_tid);
+	}
+
+	Thread::CoreSchedulerStats GetStats() const {
+		std::lock_guard            lock(m_mutex);
+		Thread::CoreSchedulerStats s;
+		s.physical_cores         = static_cast<int>(m_cores.size());
+		s.logical_cores          = CountLogicalCpus(m_cores);
+		s.gpu_budget             = m_plan.active_gpu_budget;
+		s.gpu_budget_min         = m_plan.gpu_budget_min;
+		s.gpu_budget_max         = m_plan.gpu_budget_max;
+		s.gpu_primary_logical    = static_cast<int>(m_plan.gpu_primary_cpus.size());
+		s.gpu_worker_logical     = static_cast<int>(m_plan.gpu_worker_cpus.size());
+		s.guest_logical          = static_cast<int>(m_plan.guest_all_cpus.size());
+		s.active_gpu_workers     = m_active_gpu_workers;
+		s.gpu_shares_primary_smt = m_plan.gpu_shares_primary_smt;
+		s.gpu_primary_util       = m_last_primary_util;
+		s.gpu_worker_util_cores  = m_last_worker_util_cores;
+		return s;
+	}
+
+	Thread::ThreadDomain ClassifyThread(uint64_t os_tid) const {
+		std::lock_guard lock(m_mutex);
+		if (const auto it = m_host_threads.find(os_tid); it != m_host_threads.end()) {
+			switch (it->second.role) {
+				case Thread::HostThreadRole::GpuPrimary: return Thread::ThreadDomain::GpuPrimary;
+				case Thread::HostThreadRole::GpuWorker: return Thread::ThreadDomain::GpuWorker;
+				case Thread::HostThreadRole::HostBackground:
+					return Thread::ThreadDomain::Background;
+			}
+		}
+		if (m_guest_threads.contains(os_tid)) {
+			return Thread::ThreadDomain::Guest;
+		}
+		return Thread::ThreadDomain::Other;
+	}
+
+private:
+	struct HostEntry {
+		pthread_t              pt {};
+		Thread::HostThreadRole role {};
+		uint64_t               last_cpu_ns = 0;
+	};
+
+	struct GuestEntry {
+		pthread_t               pt {};
+		Thread::GuestThreadTier tier {};
+		uint64_t                guest_mask     = 0;
+		int                     guest_priority = 700;
+	};
+
+	CoreScheduler() {
+		const char* no_reserve = std::getenv("KYTY_NO_RESERVE_GPU_CORE");
+		if (no_reserve != nullptr && std::strcmp(no_reserve, "1") == 0) {
+			return;
+		}
+		if (sched_getaffinity(0, sizeof(m_allowed), &m_allowed) != 0) {
+			return;
+		}
+		std::map<int, Thread::PhysicalCoreInfo> by_first;
+		for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+			if (!CPU_ISSET(cpu, &m_allowed)) {
+				continue;
+			}
+			const auto path  = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/";
+			int        first = 0;
+			if (!(std::ifstream(path + "topology/thread_siblings_list") >> first)) {
+				return;
+			}
+			auto& core = by_first[first];
+			core.siblings.push_back(cpu);
+			core.lowest_cpu =
+			    core.siblings.size() == 1 ? cpu : std::min(core.lowest_cpu, cpu);
+			std::ifstream(path + "acpi_cppc/highest_perf") >> core.performance;
+			std::ifstream(path + "cpufreq/cpuinfo_max_freq") >> core.frequency;
+			int llc = -1;
+			if (!(std::ifstream(path + "cache/index3/id") >> llc)) {
+				if (!(std::ifstream(path + "topology/physical_package_id") >> llc)) {
+					llc = 0;
+				}
+			}
+			core.llc_id = llc;
+		}
+		m_cores.reserve(by_first.size());
+		unsigned max_perf = 0;
+		unsigned max_freq = 0;
+		size_t   max_sibs = 0;
+		for (auto& [first, core]: by_first) {
+			(void)first;
+			std::ranges::sort(core.siblings);
+			max_perf = std::max(max_perf, core.performance);
+			max_freq = std::max(max_freq, core.frequency);
+			max_sibs = std::max(max_sibs, core.siblings.size());
+			m_cores.push_back(std::move(core));
+		}
+		std::ranges::sort(m_cores, {}, &Thread::PhysicalCoreInfo::lowest_cpu);
+		for (auto& core: m_cores) {
+			if ((max_perf > 0 && core.performance > 0 && core.performance < max_perf) ||
+			    (max_sibs >= 2 && core.siblings.size() == 1 && max_freq > 0 &&
+			     core.frequency < max_freq)) {
+				core.is_efficiency_core = true;
+			}
+		}
+
+		const auto [min_b, max_b] = Thread::ComputeGpuBudgetBounds(m_cores, 0);
+		(void)max_b;
+		m_current_budget = min_b;
+		m_plan           = Thread::ComputeCoreAllocationPlan(m_cores, m_current_budget, 0);
+		UpdateMasksFromPlanUnlocked();
+
+		if (m_plan.active_gpu_budget > 0) {
+			if (sched_setaffinity(0, sizeof(m_guest_all_mask), &m_guest_all_mask) != 0) {
+				m_cores.clear();
+				m_plan           = {};
+				m_current_budget = 0;
+			}
+		}
+	}
+
+	void UpdateMasksFromPlanUnlocked() {
+		m_gpu_primary_mask     = BuildCpuSetFromList(m_plan.gpu_primary_cpus);
+		m_gpu_worker_mask      = BuildCpuSetFromList(m_plan.gpu_worker_cpus);
+		m_guest_all_mask       = BuildCpuSetFromList(m_plan.guest_all_cpus);
+		m_guest_pool_mask      = BuildCpuSetFromList(m_plan.guest_pool_cpus);
+		m_guest_core6_mask     = BuildCpuSetFromList(m_plan.guest_core6_cpus);
+		m_host_background_mask = BuildCpuSetFromList(m_plan.host_background_cpus);
+	}
+
+	int AssignedCpuForRoleUnlocked(Thread::HostThreadRole role) const {
+		switch (role) {
+			case Thread::HostThreadRole::GpuPrimary:
+				return LowestCpuInList(m_plan.gpu_primary_cpus);
+			case Thread::HostThreadRole::GpuWorker:
+				return LowestCpuInList(m_plan.gpu_worker_cpus);
+			case Thread::HostThreadRole::HostBackground: return -1;
+		}
+		return -1;
+	}
+
+	void ApplyHostAffinityUnlocked(pthread_t pt, Thread::HostThreadRole role) const {
+		switch (role) {
+			case Thread::HostThreadRole::GpuPrimary:
+				if (CPU_COUNT(&m_gpu_primary_mask) > 0) {
+					pthread_setaffinity_np(pt, sizeof(m_gpu_primary_mask), &m_gpu_primary_mask);
+				}
+				break;
+			case Thread::HostThreadRole::GpuWorker:
+				if (CPU_COUNT(&m_gpu_worker_mask) > 0) {
+					pthread_setaffinity_np(pt, sizeof(m_gpu_worker_mask), &m_gpu_worker_mask);
+				}
+				break;
+			case Thread::HostThreadRole::HostBackground:
+				if (CPU_COUNT(&m_host_background_mask) > 0) {
+					pthread_setaffinity_np(pt, sizeof(m_host_background_mask),
+					                       &m_host_background_mask);
+				}
+				break;
+		}
+	}
+
+	bool BuildGuestCpuSetUnlocked(Thread::GuestThreadTier tier, uint64_t guest_mask,
+	                              cpu_set_t* out) const {
+		CPU_ZERO(out);
+		if (m_cores.empty()) {
+			return false;
+		}
+		if (m_plan.guest_core_indices.size() >= 7) {
+			const uint64_t effective = guest_mask & GUEST_CPU_MASK;
+			if (effective == 0 || effective == GUEST_CPU_MASK) {
+				*out = m_guest_all_mask;
+				return true;
+			}
+			for (int g = 0; g < GUEST_CPU_COUNT; ++g) {
+				if ((effective & (1ull << g)) == 0) {
+					continue;
+				}
+				const size_t ps5_core = static_cast<size_t>(g / 2);
+				const size_t ps5_sib  = static_cast<size_t>(g % 2);
+				const auto&  host_core =
+				    m_cores[m_plan.guest_core_indices[ps5_core]];
+				CPU_SET(host_core.siblings[ps5_sib % host_core.siblings.size()], out);
+			}
+			return CPU_COUNT(out) > 0;
+		}
+		if (tier == Thread::GuestThreadTier::High) {
+			*out = m_guest_all_mask;
+			return true;
+		}
+		const uint64_t effective = guest_mask & GUEST_CPU_MASK;
+		if (effective == GUEST_CORE6_MASK) {
+			*out = m_guest_core6_mask;
+			return true;
+		}
+		if (effective != 0 && (effective & GUEST_CORE6_MASK) == 0) {
+			*out = m_guest_pool_mask;
+			return true;
+		}
+		*out = m_guest_all_mask;
+		return true;
+	}
+
+	void RecomputePlanAndReapplyGpuUnlocked() {
+		const auto new_plan =
+		    Thread::ComputeCoreAllocationPlan(m_cores, m_current_budget, m_active_gpu_workers);
+		m_current_budget = new_plan.active_gpu_budget;
+		m_plan           = new_plan;
+		UpdateMasksFromPlanUnlocked();
+		for (const auto& [tid, entry]: m_host_threads) {
+			(void)tid;
+			if (entry.role == Thread::HostThreadRole::GpuPrimary ||
+			    entry.role == Thread::HostThreadRole::GpuWorker) {
+				ApplyHostAffinityUnlocked(entry.pt, entry.role);
+			}
+		}
+	}
+
+	void ReapplyAllUnlocked() {
+		UpdateMasksFromPlanUnlocked();
+		for (const auto& [tid, entry]: m_host_threads) {
+			(void)tid;
+			ApplyHostAffinityUnlocked(entry.pt, entry.role);
+		}
+		for (const auto& [tid, entry]: m_guest_threads) {
+			(void)tid;
+			cpu_set_t cpuset {};
+			if (BuildGuestCpuSetUnlocked(entry.tier, entry.guest_mask, &cpuset)) {
+				pthread_setaffinity_np(entry.pt, sizeof(cpuset), &cpuset);
+			}
+		}
+	}
+
+	void MonitorLoop() {
+		(void)setpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)), 10);
+		{
+			std::lock_guard lock(m_mutex);
+			if (CPU_COUNT(&m_host_background_mask) > 0) {
+				sched_setaffinity(0, sizeof(m_host_background_mask), &m_host_background_mask);
+			}
+		}
+
+		auto prev_wall    = std::chrono::steady_clock::now();
+		auto prev_proc_ns = ReadProcessCpuNs();
+		while (true) {
+			std::unique_lock lock(m_mutex);
+			if (m_cv.wait_for(lock, std::chrono::milliseconds(500),
+			                  [this] { return m_stop_monitor; })) {
+				break;
+			}
+			const auto     now = std::chrono::steady_clock::now();
+			const uint64_t dt_ns =
+			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                              now - prev_wall)
+			                              .count());
+			prev_wall              = now;
+			const uint64_t cur_proc_ns = ReadProcessCpuNs();
+			const uint64_t proc_delta  = cur_proc_ns > prev_proc_ns ? cur_proc_ns - prev_proc_ns : 0;
+			prev_proc_ns               = cur_proc_ns;
+			if (dt_ns == 0 || m_cores.empty()) {
+				continue;
+			}
+
+			uint64_t primary_delta = 0;
+			uint64_t worker_delta  = 0;
+			for (auto& [tid, entry]: m_host_threads) {
+				(void)tid;
+				if (entry.role != Thread::HostThreadRole::GpuPrimary &&
+				    entry.role != Thread::HostThreadRole::GpuWorker) {
+					continue;
+				}
+				const uint64_t cur_ns = ReadThreadCpuNs(entry.pt);
+				if (cur_ns > entry.last_cpu_ns) {
+					const uint64_t d = cur_ns - entry.last_cpu_ns;
+					if (entry.role == Thread::HostThreadRole::GpuPrimary) {
+						primary_delta += d;
+					} else {
+						worker_delta += d;
+					}
+				}
+				entry.last_cpu_ns = cur_ns;
+			}
+
+			const uint64_t gpu_delta = primary_delta + worker_delta;
+			const uint64_t guest_delta =
+			    proc_delta > gpu_delta ? proc_delta - gpu_delta : 0;
+			const int guest_logical =
+			    std::max(1, static_cast<int>(m_plan.guest_all_cpus.size()));
+			const double guest_util = std::clamp(
+			    static_cast<double>(guest_delta) /
+			        (static_cast<double>(dt_ns) * static_cast<double>(guest_logical)),
+			    0.0, 1.0);
+
+			const double primary_util = std::clamp(
+			    static_cast<double>(primary_delta) / static_cast<double>(dt_ns), 0.0, 1.0);
+			const double worker_util_cores =
+			    static_cast<double>(worker_delta) / static_cast<double>(dt_ns);
+			m_last_primary_util      = primary_util;
+			m_last_worker_util_cores = worker_util_cores;
+			const int worker_cap =
+			    m_plan.gpu_shares_primary_smt ? 1 : std::max(0, m_current_budget - 1);
+
+			const int next_budget = m_controller.Update(
+			    primary_util, worker_util_cores, guest_util, worker_cap,
+			    m_plan.gpu_shares_primary_smt, m_current_budget, m_plan.gpu_budget_min,
+			    m_plan.gpu_budget_max);
+			if (next_budget != m_current_budget) {
+				m_current_budget = next_budget;
+				m_plan = Thread::ComputeCoreAllocationPlan(m_cores, m_current_budget,
+				                                           m_active_gpu_workers);
+				ReapplyAllUnlocked();
+			}
+		}
+	}
+
+	mutable std::mutex                      m_mutex;
+	std::condition_variable                 m_cv;
+	std::thread                             m_monitor_thread;
+	bool                                    m_monitor_started        = false;
+	bool                                    m_stop_monitor           = false;
+	int                                     m_active_gpu_workers     = 0;
+	int                                     m_current_budget         = 0;
+	double                                  m_last_primary_util      = 0.0;
+	double                                  m_last_worker_util_cores = 0.0;
+	cpu_set_t                               m_allowed {};
+	cpu_set_t                               m_gpu_primary_mask {};
+	cpu_set_t                               m_gpu_worker_mask {};
+	cpu_set_t                               m_guest_all_mask {};
+	cpu_set_t                               m_guest_pool_mask {};
+	cpu_set_t                               m_guest_core6_mask {};
+	cpu_set_t                               m_host_background_mask {};
+	std::vector<Thread::PhysicalCoreInfo>   m_cores;
+	Thread::CoreAllocationPlan              m_plan;
+	Thread::AdaptiveGpuBudgetController     m_controller;
+	std::unordered_map<uint64_t, HostEntry> m_host_threads;
+	std::unordered_map<uint64_t, GuestEntry> m_guest_threads;
+};
+
+} // namespace
+
+#endif
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 
 constexpr DWORD KYTY_CS_SPIN_COUNT = 4000;
 
@@ -124,82 +826,412 @@ static CONDITION_VARIABLE* ToCv(void** storage) {
 	return reinterpret_cast<CONDITION_VARIABLE*>(storage);
 }
 
-static int ReserveCore() {
-	// Leave explicit affinity/CPU-set policies and multi-group systems alone.
-	DWORD_PTR      process_mask = 0;
-	DWORD_PTR      system_mask  = 0;
-	GROUP_AFFINITY thread_affinity {};
-	ULONG          count = 0;
-	if (GetActiveProcessorGroupCount() != 1 ||
-	    GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) == 0 ||
-	    GetThreadGroupAffinity(GetCurrentThread(), &thread_affinity) == 0 ||
-	    process_mask != system_mask || thread_affinity.Mask != process_mask ||
-	    GetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0, &count) == 0 || count != 0 ||
-	    GetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0, &count) == 0 || count != 0) {
-		return -1;
-	}
-	ULONG size = 0;
-	GetSystemCpuSetInformation(nullptr, 0, &size, GetCurrentProcess(), 0);
-	std::vector<uint8_t> buffer(size);
-	if (GetSystemCpuSetInformation(reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(buffer.data()),
-	                               size, &size, GetCurrentProcess(), 0) == 0) {
-		return -1;
-	}
-	using CpuSet = decltype(SYSTEM_CPU_SET_INFORMATION::CpuSet);
-	std::vector<const CpuSet*> sets;
-	std::bitset<256>           cores;
-	for (ULONG offset = 0; offset < size;) {
-		const auto& entry = *reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(&buffer[offset]);
-		offset += entry.Size;
-		if (entry.Type != CpuSetInformation ||
-		    (entry.CpuSet.Allocated != 0 && entry.CpuSet.AllocatedToTargetProcess == 0)) {
-			continue;
-		}
-		sets.push_back(&entry.CpuSet);
-		cores.set(entry.CpuSet.CoreIndex);
-	}
-	// Leave the guest at least the seven cores a PS5 game expects for its own threads.
-	if (cores.count() < 8) {
-		return -1;
-	}
-	// Highest efficiency, then scheduling class, then the last core; core 0 serves interrupts.
-	const auto* best = *std::ranges::max_element(sets, {}, [](const CpuSet* set) {
-		return std::tuple(set->EfficiencyClass, set->SchedulingClass, set->CoreIndex);
-	});
+namespace {
 
-	std::vector<ULONG> reserved;
-	std::vector<ULONG> others;
-	int                first = best->LogicalProcessorIndex;
-	for (const auto* set: sets) {
-		if (set->CoreIndex == best->CoreIndex) {
-			reserved.push_back(set->Id);
-			first = std::min<int>(first, set->LogicalProcessorIndex);
-		} else {
-			others.push_back(set->Id);
-		}
+uint64_t FileTimeToNs(const FILETIME& ft) {
+	ULARGE_INTEGER u {};
+	u.LowPart  = ft.dwLowDateTime;
+	u.HighPart = ft.dwHighDateTime;
+	return u.QuadPart * 100ull;
+}
+
+uint64_t ReadProcessCpuNsWin() {
+	FILETIME create {}, exit {}, kernel {}, user {};
+	if (GetProcessTimes(GetCurrentProcess(), &create, &exit, &kernel, &user) == 0) {
+		return 0;
 	}
-	if (SetProcessDefaultCpuSets(GetCurrentProcess(), others.data(),
-	                             static_cast<ULONG>(others.size())) == 0) {
+	return FileTimeToNs(kernel) + FileTimeToNs(user);
+}
+
+uint64_t ReadThreadCpuNsWin(HANDLE thread_handle) {
+	FILETIME create {}, exit {}, kernel {}, user {};
+	if (thread_handle == nullptr ||
+	    GetThreadTimes(thread_handle, &create, &exit, &kernel, &user) == 0) {
+		return 0;
+	}
+	return FileTimeToNs(kernel) + FileTimeToNs(user);
+}
+
+int ApplyWindowsCpuSetsToThread(HANDLE thread_handle, const std::vector<int>& set_ids,
+                                const std::unordered_map<int, int>& to_logical) {
+	if (thread_handle == nullptr || set_ids.empty()) {
 		return -1;
 	}
-	if (SetThreadSelectedCpuSets(GetCurrentThread(), reserved.data(),
-	                             static_cast<ULONG>(reserved.size())) == 0) {
-		SetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0);
+	std::vector<ULONG> ids;
+	ids.reserve(set_ids.size());
+	int first = -1;
+	for (const int id: set_ids) {
+		ids.push_back(static_cast<ULONG>(id));
+		if (const auto it = to_logical.find(id); it != to_logical.end()) {
+			first = first < 0 ? it->second : std::min(first, it->second);
+		}
+	}
+	if (SetThreadSelectedCpuSets(thread_handle, ids.data(), static_cast<ULONG>(ids.size())) == 0) {
 		return -1;
 	}
 	return first;
 }
 
-#endif
+class WindowsCoreScheduler {
+public:
+	static WindowsCoreScheduler& Instance() {
+		static WindowsCoreScheduler instance;
+		return instance;
+	}
 
-namespace Common {
+	~WindowsCoreScheduler() {
+		{
+			std::lock_guard lock(m_mutex);
+			m_stop_monitor = true;
+		}
+		m_cv.notify_all();
+		if (m_monitor_thread.joinable()) {
+			m_monitor_thread.join();
+		}
+		std::lock_guard lock(m_mutex);
+		for (auto& [tid, entry]: m_host_threads) {
+			(void)tid;
+			if (entry.handle != nullptr) {
+				CloseHandle(entry.handle);
+			}
+		}
+		m_host_threads.clear();
+	}
+
+	int RecommendedGpuWorkerCount() const {
+		std::lock_guard lock(m_mutex);
+		return RecommendedGpuWorkerCountForCores(static_cast<int>(m_cores.size()));
+	}
+
+	Thread::CoreSchedulerStats GetStats() const {
+		std::lock_guard            lock(m_mutex);
+		Thread::CoreSchedulerStats s;
+		s.physical_cores         = static_cast<int>(m_cores.size());
+		s.logical_cores          = CountLogicalCpus(m_cores);
+		s.gpu_budget             = m_plan.active_gpu_budget;
+		s.gpu_budget_min         = m_plan.gpu_budget_min;
+		s.gpu_budget_max         = m_plan.gpu_budget_max;
+		s.gpu_primary_logical    = static_cast<int>(m_plan.gpu_primary_cpus.size());
+		s.gpu_worker_logical     = static_cast<int>(m_plan.gpu_worker_cpus.size());
+		s.guest_logical          = static_cast<int>(m_plan.guest_all_cpus.size());
+		s.active_gpu_workers     = m_active_gpu_workers;
+		s.gpu_shares_primary_smt = m_plan.gpu_shares_primary_smt;
+		s.gpu_primary_util       = m_last_primary_util;
+		s.gpu_worker_util_cores  = m_last_worker_util_cores;
+		return s;
+	}
+
+	Thread::ThreadDomain ClassifyThread(uint64_t os_tid) const {
+		std::lock_guard lock(m_mutex);
+		if (const auto it = m_host_threads.find(os_tid); it != m_host_threads.end()) {
+			switch (it->second.role) {
+				case Thread::HostThreadRole::GpuPrimary: return Thread::ThreadDomain::GpuPrimary;
+				case Thread::HostThreadRole::GpuWorker: return Thread::ThreadDomain::GpuWorker;
+				case Thread::HostThreadRole::HostBackground:
+					return Thread::ThreadDomain::Background;
+			}
+		}
+		return Thread::ThreadDomain::Other;
+	}
+
+	int RegisterHostThread(uint64_t tid, Thread::HostThreadRole role) {
+		std::lock_guard lock(m_mutex);
+		ApplyThreadPriorityWin(GetCurrentThread(), role);
+		if (!m_valid) {
+			return -1;
+		}
+		HANDLE dup = nullptr;
+		if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &dup,
+		                    THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION,
+		                    FALSE, 0) == 0) {
+			return ApplyHostAffinityUnlocked(GetCurrentThread(), role);
+		}
+		const auto it       = m_host_threads.find(tid);
+		const bool inserted = it == m_host_threads.end();
+		if (!inserted && it->second.handle != nullptr) {
+			CloseHandle(it->second.handle);
+		}
+		m_host_threads.insert_or_assign(
+		    tid, HostEntry {dup, role, ReadThreadCpuNsWin(dup)});
+		if (role == Thread::HostThreadRole::GpuWorker && inserted) {
+			++m_active_gpu_workers;
+			RecomputePlanAndReapplyUnlocked(false);
+		}
+		const int assigned = ApplyHostAffinityUnlocked(dup, role);
+		if ((role == Thread::HostThreadRole::GpuPrimary ||
+		     role == Thread::HostThreadRole::GpuWorker) &&
+		    !m_monitor_started) {
+			const auto [min_b, max_b] =
+			    Thread::ComputeGpuBudgetBounds(m_cores, std::max(1, m_active_gpu_workers));
+			if (max_b > min_b) {
+				m_monitor_started = true;
+				m_monitor_thread  = std::thread([this] { MonitorLoop(); });
+			}
+		}
+		return assigned;
+	}
+
+	void UnregisterHostThread(uint64_t tid, Thread::HostThreadRole role) {
+		std::lock_guard lock(m_mutex);
+		const auto      it = m_host_threads.find(tid);
+		if (it == m_host_threads.end()) {
+			return;
+		}
+		if (it->second.handle != nullptr) {
+			CloseHandle(it->second.handle);
+		}
+		m_host_threads.erase(it);
+		if (role == Thread::HostThreadRole::GpuWorker && m_active_gpu_workers > 0) {
+			--m_active_gpu_workers;
+			RecomputePlanAndReapplyUnlocked(false);
+		}
+	}
+
+	int ApplyHostThreadOneShot(Thread::HostThreadRole role) {
+		std::lock_guard lock(m_mutex);
+		ApplyThreadPriorityWin(GetCurrentThread(), role);
+		if (!m_valid) {
+			return -1;
+		}
+		return ApplyHostAffinityUnlocked(GetCurrentThread(), role);
+	}
+
+private:
+	struct HostEntry {
+		HANDLE                 handle = nullptr;
+		Thread::HostThreadRole role {};
+		uint64_t               last_cpu_ns = 0;
+	};
+
+	WindowsCoreScheduler() {
+		const char* no_reserve = std::getenv("KYTY_NO_RESERVE_GPU_CORE");
+		if (no_reserve != nullptr && std::strcmp(no_reserve, "1") == 0) {
+			return;
+		}
+		DWORD_PTR      process_mask = 0;
+		DWORD_PTR      system_mask  = 0;
+		GROUP_AFFINITY thread_affinity {};
+		ULONG          count = 0;
+		if (GetActiveProcessorGroupCount() != 1 ||
+		    GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) == 0 ||
+		    GetThreadGroupAffinity(GetCurrentThread(), &thread_affinity) == 0 ||
+		    process_mask != system_mask || thread_affinity.Mask != process_mask ||
+		    GetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0, &count) == 0 || count != 0 ||
+		    GetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0, &count) == 0 || count != 0) {
+			return;
+		}
+		ULONG size = 0;
+		GetSystemCpuSetInformation(nullptr, 0, &size, GetCurrentProcess(), 0);
+		std::vector<uint8_t> buffer(size);
+		if (GetSystemCpuSetInformation(reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(buffer.data()),
+		                               size, &size, GetCurrentProcess(), 0) == 0) {
+			return;
+		}
+		std::map<BYTE, Thread::PhysicalCoreInfo> by_core;
+		BYTE                                     max_eff = 0;
+		for (ULONG offset = 0; offset < size;) {
+			const auto& entry =
+			    *reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(&buffer[offset]);
+			offset += entry.Size;
+			if (entry.Type != CpuSetInformation ||
+			    (entry.CpuSet.Allocated != 0 && entry.CpuSet.AllocatedToTargetProcess == 0)) {
+				continue;
+			}
+			auto& core = by_core[entry.CpuSet.CoreIndex];
+			core.siblings.push_back(static_cast<int>(entry.CpuSet.Id));
+			core.lowest_cpu = core.siblings.size() == 1
+			                      ? static_cast<int>(entry.CpuSet.LogicalProcessorIndex)
+			                      : std::min(core.lowest_cpu,
+			                                 static_cast<int>(entry.CpuSet.LogicalProcessorIndex));
+			core.performance = std::max<unsigned>(core.performance, entry.CpuSet.EfficiencyClass);
+			core.frequency   = std::max<unsigned>(core.frequency, entry.CpuSet.SchedulingClass);
+			core.llc_id      = static_cast<int>(entry.CpuSet.LastLevelCacheIndex);
+			max_eff          = std::max(max_eff, entry.CpuSet.EfficiencyClass);
+			m_set_id_to_logical[static_cast<int>(entry.CpuSet.Id)] =
+			    static_cast<int>(entry.CpuSet.LogicalProcessorIndex);
+		}
+		for (auto& [cid, core]: by_core) {
+			(void)cid;
+			if (max_eff > 0 && core.performance < max_eff) {
+				core.is_efficiency_core = true;
+			}
+			m_cores.push_back(std::move(core));
+		}
+		std::ranges::sort(m_cores, {}, &Thread::PhysicalCoreInfo::lowest_cpu);
+		const auto [min_b, max_b] = Thread::ComputeGpuBudgetBounds(m_cores, 0);
+		(void)max_b;
+		m_current_budget = min_b;
+		m_plan           = Thread::ComputeCoreAllocationPlan(m_cores, m_current_budget, 0);
+		if (m_plan.active_gpu_budget > 0 && ApplyProcessDefaultGuestSetsUnlocked()) {
+			m_valid = true;
+		}
+	}
+
+	static void ApplyThreadPriorityWin(HANDLE thread_handle, Thread::HostThreadRole role) {
+		switch (role) {
+			case Thread::HostThreadRole::GpuPrimary:
+				SetThreadPriority(thread_handle, THREAD_PRIORITY_ABOVE_NORMAL);
+				break;
+			case Thread::HostThreadRole::GpuWorker: break;
+			case Thread::HostThreadRole::HostBackground:
+				SetThreadPriority(thread_handle, THREAD_PRIORITY_BELOW_NORMAL);
+				break;
+		}
+	}
+
+	bool ApplyProcessDefaultGuestSetsUnlocked() const {
+		if (m_plan.guest_all_cpus.empty()) {
+			return false;
+		}
+		std::vector<ULONG> guest_sets;
+		guest_sets.reserve(m_plan.guest_all_cpus.size());
+		for (const int id: m_plan.guest_all_cpus) {
+			guest_sets.push_back(static_cast<ULONG>(id));
+		}
+		return SetProcessDefaultCpuSets(GetCurrentProcess(), guest_sets.data(),
+		                                static_cast<ULONG>(guest_sets.size())) != 0;
+	}
+
+	int ApplyHostAffinityUnlocked(HANDLE thread_handle, Thread::HostThreadRole role) const {
+		switch (role) {
+			case Thread::HostThreadRole::GpuPrimary:
+				return ApplyWindowsCpuSetsToThread(thread_handle, m_plan.gpu_primary_cpus,
+				                                   m_set_id_to_logical);
+			case Thread::HostThreadRole::GpuWorker:
+				return ApplyWindowsCpuSetsToThread(thread_handle, m_plan.gpu_worker_cpus,
+				                                   m_set_id_to_logical);
+			case Thread::HostThreadRole::HostBackground:
+				(void)ApplyWindowsCpuSetsToThread(thread_handle, m_plan.host_background_cpus,
+				                                  m_set_id_to_logical);
+				return -1;
+		}
+		return -1;
+	}
+
+	void RecomputePlanAndReapplyUnlocked(bool include_guest_process_default) {
+		const auto new_plan =
+		    Thread::ComputeCoreAllocationPlan(m_cores, m_current_budget, m_active_gpu_workers);
+		m_current_budget = new_plan.active_gpu_budget;
+		m_plan           = new_plan;
+		if (include_guest_process_default) {
+			(void)ApplyProcessDefaultGuestSetsUnlocked();
+		}
+		for (const auto& [tid, entry]: m_host_threads) {
+			(void)tid;
+			if (entry.handle != nullptr) {
+				(void)ApplyHostAffinityUnlocked(entry.handle, entry.role);
+			}
+		}
+	}
+
+	void MonitorLoop() {
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+		{
+			std::lock_guard lock(m_mutex);
+			if (m_valid) {
+				(void)ApplyHostAffinityUnlocked(GetCurrentThread(),
+				                                Thread::HostThreadRole::HostBackground);
+			}
+		}
+
+		auto prev_wall    = std::chrono::steady_clock::now();
+		auto prev_proc_ns = ReadProcessCpuNsWin();
+		while (true) {
+			std::unique_lock lock(m_mutex);
+			if (m_cv.wait_for(lock, std::chrono::milliseconds(500),
+			                  [this] { return m_stop_monitor; })) {
+				break;
+			}
+			const auto     now = std::chrono::steady_clock::now();
+			const uint64_t dt_ns =
+			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                              now - prev_wall)
+			                              .count());
+			prev_wall                  = now;
+			const uint64_t cur_proc_ns = ReadProcessCpuNsWin();
+			const uint64_t proc_delta  = cur_proc_ns > prev_proc_ns ? cur_proc_ns - prev_proc_ns : 0;
+			prev_proc_ns               = cur_proc_ns;
+			if (dt_ns == 0 || !m_valid) {
+				continue;
+			}
+
+			uint64_t primary_delta = 0;
+			uint64_t worker_delta  = 0;
+			for (auto& [tid, entry]: m_host_threads) {
+				(void)tid;
+				if (entry.role != Thread::HostThreadRole::GpuPrimary &&
+				    entry.role != Thread::HostThreadRole::GpuWorker) {
+					continue;
+				}
+				const uint64_t cur_ns = ReadThreadCpuNsWin(entry.handle);
+				if (cur_ns > entry.last_cpu_ns) {
+					const uint64_t d = cur_ns - entry.last_cpu_ns;
+					if (entry.role == Thread::HostThreadRole::GpuPrimary) {
+						primary_delta += d;
+					} else {
+						worker_delta += d;
+					}
+				}
+				entry.last_cpu_ns = cur_ns;
+			}
+
+			const uint64_t gpu_delta = primary_delta + worker_delta;
+			const uint64_t guest_delta =
+			    proc_delta > gpu_delta ? proc_delta - gpu_delta : 0;
+			const int guest_logical =
+			    std::max(1, static_cast<int>(m_plan.guest_all_cpus.size()));
+			const double guest_util = std::clamp(
+			    static_cast<double>(guest_delta) /
+			        (static_cast<double>(dt_ns) * static_cast<double>(guest_logical)),
+			    0.0, 1.0);
+
+			const double primary_util = std::clamp(
+			    static_cast<double>(primary_delta) / static_cast<double>(dt_ns), 0.0, 1.0);
+			const double worker_util_cores =
+			    static_cast<double>(worker_delta) / static_cast<double>(dt_ns);
+			m_last_primary_util      = primary_util;
+			m_last_worker_util_cores = worker_util_cores;
+			const int worker_cap =
+			    m_plan.gpu_shares_primary_smt ? 1 : std::max(0, m_current_budget - 1);
+
+			const int next_budget = m_controller.Update(
+			    primary_util, worker_util_cores, guest_util, worker_cap,
+			    m_plan.gpu_shares_primary_smt, m_current_budget, m_plan.gpu_budget_min,
+			    m_plan.gpu_budget_max);
+			if (next_budget != m_current_budget) {
+				m_current_budget = next_budget;
+				RecomputePlanAndReapplyUnlocked(true);
+			}
+		}
+	}
+
+	mutable std::mutex                      m_mutex;
+	std::condition_variable                 m_cv;
+	std::thread                             m_monitor_thread;
+	bool                                    m_valid                  = false;
+	bool                                    m_monitor_started        = false;
+	bool                                    m_stop_monitor           = false;
+	int                                     m_active_gpu_workers     = 0;
+	int                                     m_current_budget         = 0;
+	double                                  m_last_primary_util      = 0.0;
+	double                                  m_last_worker_util_cores = 0.0;
+	std::vector<Thread::PhysicalCoreInfo>   m_cores;
+	std::unordered_map<int, int>            m_set_id_to_logical;
+	Thread::CoreAllocationPlan              m_plan;
+	Thread::AdaptiveGpuBudgetController     m_controller;
+	std::unordered_map<uint64_t, HostEntry> m_host_threads;
+};
+
+} // namespace
+
+#endif
 
 static std::thread::id g_main_thread;
 
 void InitializeThreads() {
 	g_main_thread = std::this_thread::get_id();
 #ifdef __linux__
-	GetCoreReservation();
+	CoreScheduler::Instance().Initialize();
 #endif
 }
 
@@ -232,25 +1264,102 @@ bool Thread::IsMainThread() {
 	return g_main_thread == std::this_thread::get_id();
 }
 
-int Thread::ReserveCoreForCurrentThread() {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	return ReserveCore();
-#elif defined(__linux__)
-	const auto& core = GetCoreReservation();
-	return core.first >= 0 && sched_setaffinity(0, sizeof(core.cpus), &core.cpus) == 0 ? core.first
-	                                                                                   : -1;
+int Thread::GetRecommendedGpuWorkerCount() {
+#ifdef __linux__
+	return CoreScheduler::Instance().RecommendedGpuWorkerCount();
+#elif KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	return WindowsCoreScheduler::Instance().RecommendedGpuWorkerCount();
 #else
+	return 1;
+#endif
+}
+
+Thread::CoreSchedulerStats Thread::GetCoreSchedulerStats() {
+#ifdef __linux__
+	return CoreScheduler::Instance().GetStats();
+#elif KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	return WindowsCoreScheduler::Instance().GetStats();
+#else
+	return {};
+#endif
+}
+
+Thread::ThreadDomain Thread::ClassifyThreadDomain(uint64_t os_tid) {
+#ifdef __linux__
+	return CoreScheduler::Instance().ClassifyThread(os_tid);
+#elif KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	return WindowsCoreScheduler::Instance().ClassifyThread(os_tid);
+#else
+	(void)os_tid;
+	return ThreadDomain::Other;
+#endif
+}
+
+Thread::ScopedHostThreadRole::ScopedHostThreadRole(HostThreadRole role): m_role(role) {
+#ifdef __linux__
+	m_thread_key   = static_cast<uint64_t>(::syscall(SYS_gettid));
+	m_assigned_cpu = CoreScheduler::Instance().RegisterHostThread(m_thread_key, pthread_self(),
+	                                                              m_role);
+#elif KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	m_thread_key   = static_cast<uint64_t>(GetCurrentThreadId());
+	m_assigned_cpu = WindowsCoreScheduler::Instance().RegisterHostThread(m_thread_key, m_role);
+#else
+	m_assigned_cpu = ApplyHostThreadScheduling(m_role);
+#endif
+}
+
+Thread::ScopedHostThreadRole::~ScopedHostThreadRole() {
+#ifdef __linux__
+	CoreScheduler::Instance().UnregisterHostThread(m_thread_key, m_role);
+#elif KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	WindowsCoreScheduler::Instance().UnregisterHostThread(m_thread_key, m_role);
+#endif
+}
+
+int Thread::ApplyHostThreadScheduling(HostThreadRole role) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	return WindowsCoreScheduler::Instance().ApplyHostThreadOneShot(role);
+#elif defined(__linux__)
+	return CoreScheduler::Instance().ApplyHostThreadOneShot(role);
+#else
+	(void)role;
 	return -1;
 #endif
 }
 
+int Thread::ReserveCoreForCurrentThread() {
+	return ApplyHostThreadScheduling(HostThreadRole::GpuPrimary);
+}
+
 #ifdef __linux__
 void Thread::RestoreProcessAffinity() {
-	if (const auto& core = GetCoreReservation(); core.first >= 0) {
-		sched_setaffinity(0, sizeof(core.allowed), &core.allowed);
-	}
+	CoreScheduler::Instance().RestoreProcessAffinity();
+}
+
+void Thread::ApplyGuestThreadSchedulingForPthread(pthread_t thread, uint64_t host_tid,
+                                                  GuestThreadTier tier, uint64_t guest_mask,
+                                                  int guest_priority) {
+	CoreScheduler::Instance().ApplyGuestThread(thread, host_tid, tier, guest_mask, guest_priority,
+	                                           true);
+}
+
+void Thread::UnregisterGuestThread(uint64_t host_tid) {
+	CoreScheduler::Instance().UnregisterGuest(host_tid);
 }
 #endif
+
+void Thread::ApplyGuestThreadScheduling(GuestThreadTier tier, uint64_t guest_mask,
+                                        int guest_priority) {
+#ifdef __linux__
+	CoreScheduler::Instance().ApplyGuestThread(
+	    pthread_self(), static_cast<uint64_t>(::syscall(SYS_gettid)), tier, guest_mask,
+	    guest_priority, true);
+#else
+	(void)tier;
+	(void)guest_mask;
+	(void)guest_priority;
+#endif
+}
 
 int Thread::GetThreadIdUnique() {
 	static std::atomic<int> counter = 0;

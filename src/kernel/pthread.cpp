@@ -974,6 +974,16 @@ void PthreadDeleteStaticObjects(Loader::Program* program) {
 	pthread_static_objects->DeleteObjects(program);
 }
 
+static Common::Thread::GuestThreadTier ClassifyGuestThreadTier(int guest_priority, int solosched) {
+	if (guest_priority < 700 || solosched != 0) {
+		return Common::Thread::GuestThreadTier::High;
+	}
+	if (guest_priority > 700) {
+		return Common::Thread::GuestThreadTier::Low;
+	}
+	return Common::Thread::GuestThreadTier::Normal;
+}
+
 void PthreadInitSelfForMainThread() {
 	EXIT_IF(g_pthread_self != nullptr);
 
@@ -1004,6 +1014,12 @@ void PthreadInitSelfForMainThread() {
 #endif
 	g_pthread_self->host_thread_id = os_thread_id;
 	g_pthread_main                 = g_pthread_self;
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+	Common::Thread::ApplyGuestThreadScheduling(
+	    ClassifyGuestThreadTier(g_pthread_self->attr->guest_priority,
+	                            g_pthread_self->attr->solosched),
+	    g_pthread_self->attr->affinity, g_pthread_self->attr->guest_priority);
+#endif
 
 	LOGF("\tPthread main self: id = %d, os_thread_id = %" PRIu64 ", stack_addr = 0x%016" PRIx64
 	     ", stack_size = %" PRIu64 "\n",
@@ -3105,24 +3121,10 @@ bool PthreadGetGuestStack(Pthread thread, uint64_t* stack_addr, uint64_t* stack_
 }
 
 int PthreadGetPriorityForKernel(Pthread thread) {
-	if (thread == nullptr) {
+	if (thread == nullptr || thread->attr == nullptr) {
 		return 700;
 	}
-
-	sched_param param {};
-	int         pol = 0;
-
-	if (pthread_getschedparam(thread->p, &pol, &param) != 0) {
-		return 700;
-	}
-
-	if (param.sched_priority <= -2) {
-		return 767;
-	}
-	if (param.sched_priority >= +2) {
-		return 256;
-	}
-	return 700;
+	return thread->attr->guest_priority;
 }
 
 int PthreadGetCurrentPriorityForKernel() {
@@ -3147,6 +3149,9 @@ static void CleanupThread(void* arg) {
 		std::lock_guard lock(thread->native_mutex);
 		thread->state = PthreadState::Exiting;
 	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+	Common::Thread::UnregisterGuestThread(thread->host_thread_id);
+#endif
 	Loader::RuntimeLinker::DeleteThreadTls();
 }
 
@@ -3184,6 +3189,9 @@ static void* RunThread(void* arg) {
 		pthread_setname_np(pthread_self(), thread->name.substr(0, 15).c_str());
 #endif
 	}
+	Common::Thread::ApplyGuestThreadScheduling(
+	    ClassifyGuestThreadTier(thread->attr->guest_priority, thread->attr->solosched),
+	    thread->attr->affinity, thread->attr->guest_priority);
 #endif
 
 	LOGF("\tPthread run begin: %s, id = %d, os_thread_id = %" PRIu64 ", entry = 0x%016" PRIx64
@@ -3380,7 +3388,16 @@ int KYTY_SYSV_ABI PthreadSetaffinity(Pthread thread, KernelCpumask mask) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
-	auto result = PthreadAttrSetaffinity(&thread->attr, mask);
+	std::lock_guard lock(thread->native_mutex);
+	auto            result = PthreadAttrSetaffinity(&thread->attr, mask);
+	if (result == OK && thread->state == PthreadState::Running) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+		Common::Thread::ApplyGuestThreadSchedulingForPthread(
+		    thread->p, thread->host_thread_id,
+		    ClassifyGuestThreadTier(thread->attr->guest_priority, thread->attr->solosched),
+		    thread->attr->affinity, thread->attr->guest_priority);
+#endif
+	}
 
 	return result;
 }
@@ -3510,6 +3527,12 @@ int KYTY_SYSV_ABI PthreadSetprio(Pthread thread, int prio) {
 #endif
 
 	thread->attr->guest_priority = prio;
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+	Common::Thread::ApplyGuestThreadSchedulingForPthread(
+	    thread->p, thread->host_thread_id,
+	    ClassifyGuestThreadTier(thread->attr->guest_priority, thread->attr->solosched),
+	    thread->attr->affinity, thread->attr->guest_priority);
+#endif
 	LOGF("\t PthreadSetprio: %d, %d\n", thread->unique_id, prio);
 	return OK;
 }

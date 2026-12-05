@@ -297,6 +297,7 @@ uint64_t CommandScheduler::PendingPriorityOperationTick(std::optional<GuestRange
 }
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
+	Common::Thread::ScopedHostThreadRole role(Common::Thread::HostThreadRole::GpuWorker);
 	while (!stop.stop_requested()) {
 		PendingOperation operation;
 		{
@@ -543,7 +544,7 @@ void CommandScheduler::RecordThread(std::stop_token stop) {
 #if defined(__linux__)
 	pthread_setname_np(pthread_self(), "Thread_VkRecord");
 #endif
-	(void)Common::Thread::ReserveCoreForCurrentThread();
+	Common::Thread::ScopedHostThreadRole role(Common::Thread::HostThreadRole::GpuWorker);
 	for (;;) {
 		std::unique_ptr<RecordChunk> chunk;
 		{

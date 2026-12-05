@@ -1,6 +1,8 @@
 #ifndef KYTY_COMMON_HOST_STATS_H_
 #define KYTY_COMMON_HOST_STATS_H_
 
+#include "common/threads.h"
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -13,8 +15,16 @@ enum class MemoryPressure { Unknown, Normal, Warning, Critical };
 enum class ThermalPressure { Unknown, Nominal, Moderate, Heavy, Critical };
 
 struct ThreadUsage {
-	std::string name;
-	double      cpu_percent = 0.0; // Of one core.
+	uint64_t             tid = 0;
+	std::string          name;
+	double               cpu_percent = 0.0; // Of one core.
+	Thread::ThreadDomain domain      = Thread::ThreadDomain::Other;
+};
+
+struct DomainCpuUsage {
+	double cores_used     = 0.0; // Sum of thread cpu_percent / 100.0
+	int    active_threads = 0;   // Threads >= 5% of a logical core
+	int    busy_threads   = 0;   // Threads >= 50% of a logical core
 };
 
 // Host-wide and process-wide resource usage. Missing values are std::nullopt; rates are per
@@ -26,7 +36,12 @@ struct HostStats {
 	std::optional<double>    process_cpu_percent; // Share of all logical cores, 0-100.
 	std::optional<double>    system_cpu_percent;  // Whole machine, 0-100.
 	std::optional<uint32_t>  thread_count;
-	std::vector<ThreadUsage> busiest_threads; // Busiest first.
+	DomainCpuUsage           cpu_gpu_primary;
+	DomainCpuUsage           cpu_gpu_workers;
+	DomainCpuUsage           cpu_guest;
+	DomainCpuUsage           cpu_other;
+	std::vector<ThreadUsage> busiest_gpu_threads; // Busiest GPU threads first.
+	std::vector<ThreadUsage> busiest_threads;     // Busiest non-GPU threads first.
 	std::optional<double>    context_switches_per_s;
 	std::optional<double>    page_faults_per_s;
 	std::optional<double>    page_ins_per_s; // Faults that read from disk.
