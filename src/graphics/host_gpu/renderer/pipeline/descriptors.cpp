@@ -415,22 +415,10 @@ static ImageViewInfo TextureViewInfo(const ShaderRecompiler::IR::ImageResource& 
 	return view;
 }
 
-static bool ResolveTextureMipView(ImageInfo& info, uint32_t physical_levels, bool metadata,
-                                  uint32_t view_levels, uint32_t& base_level) {
-	if (!info.IsTiled()) {
-		return false;
-	}
-	ImageInfo physical = info;
-	// A view entirely past MAX_MIP addresses its own chain starting at its base mip (PPSA02110
-	// compresses mip 1 through a T# that declares one level).
-	if (base_level >= physical_levels) {
-		const auto mip  = info.MipExtent(base_level);
-		physical.extent = {mip.width, mip.height, info.IsVolume() ? mip.depth : 1u};
-		physical_levels = view_levels;
-	}
-	physical.resources.levels = physical_levels;
+static bool MatchTextureMipView(ImageInfo& info, ImageInfo& physical, bool metadata,
+                                uint32_t view_levels, uint32_t& base_level) {
 	physical.UpdateSize();
-	info.UpdateSize();
+	const auto physical_levels = physical.resources.levels;
 	const auto same_mip = [&](uint32_t target, uint32_t source) {
 		return physical.mip_layout[target] == info.mip_layout[source] &&
 		       physical.MipExtent(target) == info.MipExtent(source);
@@ -470,6 +458,28 @@ static bool ResolveTextureMipView(ImageInfo& info, uint32_t physical_levels, boo
 		}
 	}
 	return false;
+}
+
+static bool ResolveTextureMipView(ImageInfo& info, uint32_t physical_levels, bool metadata,
+                                  uint32_t view_levels, uint32_t& base_level) {
+	if (!info.IsTiled()) {
+		return false;
+	}
+	ImageInfo physical = info;
+	physical.resources.levels = physical_levels;
+	info.UpdateSize();
+	// Views entirely past MAX_MIP can address a standalone chain (No Man's Sky)
+	// or a mip that fits in the original allocation (ASTRO BOT).
+	if (base_level >= physical_levels) {
+		const auto mip = info.MipExtent(base_level);
+		ImageInfo rebased = physical;
+		rebased.extent = {mip.width, mip.height, info.IsVolume() ? mip.depth : 1u};
+		rebased.resources.levels = view_levels;
+		if (MatchTextureMipView(info, rebased, metadata, view_levels, base_level)) {
+			return true;
+		}
+	}
+	return MatchTextureMipView(info, physical, metadata, view_levels, base_level);
 }
 
 TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,

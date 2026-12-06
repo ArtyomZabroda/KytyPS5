@@ -16882,7 +16882,7 @@ public:
   void CheckRenderExecutorStencilBindingDiscovery() {
     constexpr const char *name = "RenderExecutorStencilBindingDiscovery";
     constexpr uintptr_t base = 0x0000000203600000ull;
-    constexpr uint64_t allocation_size = 0x1000000;
+    constexpr uint64_t allocation_size = 0x2000000;
     constexpr uint64_t allocation_alignment = 0x10000;
     constexpr uint64_t depth_address = base + 0x40000;
     constexpr uint64_t stencil_address = base + 0x70000;
@@ -17749,6 +17749,32 @@ public:
           (void)RenderExecutorTestAccess::ResolveTexture(executor, storage_resource, tail);
         });
 #endif
+      }
+      {
+        // ASTRO BOT writes mip 6 of a 1920x1080 render target with MAX_MIP 5.
+        constexpr uint64_t address = base + 0x1000000;
+        ShaderRecompiler::IR::DescriptorValue descriptor{};
+        descriptor.dwords = {
+            static_cast<uint32_t>(address >> 8u),
+            (static_cast<uint32_t>(Prospero::BufferFormat::k8_8_8_8UNorm) << 20u) |
+                ((1919u & 3u) << 30u),
+            (1919u >> 2u) | (1079u << 14u),
+            DstSel(4, 5, 6, 7) | (6u << 12u) | (6u << 16u) |
+                (static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u) |
+                (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u),
+            0, 0x00700000u | (5u << 4u), 0, 0};
+        descriptor.dword_count = 8;
+        const auto store = RenderExecutorTestAccess::ResolveTexture(
+            executor, fixed_storage_resource, descriptor);
+        Require(name, "render-target mip view past MAX_MIP",
+                store.desc.info.extent == vk::Extent3D{1920, 1080, 1} &&
+                    store.desc.info.resources.levels == 7 &&
+                    store.desc.info.data.size == 0xc10000 &&
+                    store.desc.view_info.base_level == 6 &&
+                    store.desc.view_info.level_count == 1 &&
+                    store.image_id &&
+                    texture_cache.FindTexture(store.image_id, store.desc) != nullptr,
+                "the view did not retain mip 6 within the original allocation");
       }
       {
         // PPSA28180 samples a 512x32 R32 Standard256B chain, which ends at 1x1
