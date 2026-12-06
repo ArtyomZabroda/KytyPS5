@@ -30,6 +30,16 @@ namespace {
 
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 
+std::vector<uint32_t>& ThreadMaterialKeys() {
+	static thread_local std::vector<uint32_t> keys;
+	return keys;
+}
+
+std::vector<ResourcePlan::SelectorKeys>& ThreadSelectorKeys() {
+	static thread_local std::vector<ResourcePlan::SelectorKeys> keys;
+	return keys;
+}
+
 bool SpecializationFail(std::string_view message) {
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
@@ -594,9 +604,9 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	const bool buffer_selector = validate_buffer_keys != nullptr && byte_keys && selector != nullptr;
 	const bool absolute_offsets = byte_keys && !buffer_selector;
 	auto* selector_keys = selector != nullptr
-	    ? &program.selector_keys[program.selector_groups[source_index]] : nullptr;
-	auto& keys = selector_keys != nullptr ? selector_keys->values : program.material_keys;
-	auto& byte_offsets = program.material_keys;
+	    ? &ThreadSelectorKeys()[program.selector_groups[source_index]] : nullptr;
+	auto& keys = selector_keys != nullptr ? selector_keys->values : ThreadMaterialKeys();
+	auto& byte_offsets = ThreadMaterialKeys();
 	const auto children_begin = descriptors.size();
 	const auto root_resource = specializations[resource_index];
 	const auto intern_candidate = [&](const DescriptorValue& candidate) {
@@ -761,7 +771,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			}
 			// Affine SMEM offsets wrap in U32 before adding the aligned immediate.
 			// Image heaps retain one bulk snapshot and their absolute byte-offset mapping.
-			auto& heap_words = program.material_keys;
+			auto& heap_words = ThreadMaterialKeys();
 			if (image_heap) {
 				heap_words.resize(table_size / 4u);
 				if (!ReadScalarTable(table_base, table_size, 0u, runtime, heap_words))
@@ -1632,7 +1642,14 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
-	for (auto& keys: program.selector_keys) keys.resolved = false;
+	auto&        tls_selector_keys = ThreadSelectorKeys();
+	const size_t selector_count    = program.selector_keys.size();
+	if (tls_selector_keys.size() < selector_count) {
+		tls_selector_keys.resize(selector_count);
+	}
+	for (size_t i = 0; i < selector_count; ++i) {
+		tls_selector_keys[i].resolved = false;
+	}
 	if (!program.resource_tracking_complete) return false;
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;

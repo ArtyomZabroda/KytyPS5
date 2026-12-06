@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/cache/samplerCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/drawPrepPool.h"
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
@@ -58,6 +59,7 @@ public:
 	ResolveCache&       GetResolveCache() { return m_resolve_cache; }
 	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
 	OcclusionQueries&   GetOcclusionQueries() { return m_occlusion_queries; }
+	DrawPrepWorkerPool& GetDrawPrepPool() { return m_draw_prep_pool; }
 	RayTracing*         GetRayTracing() { return m_ray_tracing.get(); } // With ray queries only.
 
 	
@@ -105,6 +107,7 @@ private:
 	ImageHeap                 m_image_heap;
 	PipelineCache             m_pipeline_cache; // Warm-up needs the image heap's descriptor layout.
 	OcclusionQueries          m_occlusion_queries;
+	DrawPrepWorkerPool        m_draw_prep_pool;
 	mutable std::shared_mutex m_mapped_ranges_mutex;
 	RangeSet                  m_mapped_ranges;
 	std::unique_ptr<GuestGpu> m_gpu;

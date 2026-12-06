@@ -146,6 +146,7 @@ TEST(KernelThread, HostThreadRolesIsolateGpuPrimaryWorkerAndBackground) {
 	int        bg_nice     = 0;
 	std::latch registered_latch(3);
 	std::latch release_latch(1);
+	std::latch sampled_latch(3);
 
 	std::thread t_primary([&] {
 		Common::Thread::ScopedHostThreadRole role(Common::Thread::HostThreadRole::GpuPrimary);
@@ -153,6 +154,7 @@ TEST(KernelThread, HostThreadRolesIsolateGpuPrimaryWorkerAndBackground) {
 		registered_latch.count_down();
 		release_latch.wait();
 		sched_getaffinity(0, sizeof(primary_set), &primary_set);
+		sampled_latch.arrive_and_wait();
 	});
 	std::thread t_worker([&] {
 		Common::Thread::ScopedHostThreadRole role(Common::Thread::HostThreadRole::GpuWorker);
@@ -160,6 +162,7 @@ TEST(KernelThread, HostThreadRolesIsolateGpuPrimaryWorkerAndBackground) {
 		registered_latch.count_down();
 		release_latch.wait();
 		sched_getaffinity(0, sizeof(worker_set), &worker_set);
+		sampled_latch.arrive_and_wait();
 	});
 	std::thread t_bg([&] {
 		Common::Thread::ScopedHostThreadRole role(Common::Thread::HostThreadRole::HostBackground);
@@ -167,6 +170,7 @@ TEST(KernelThread, HostThreadRolesIsolateGpuPrimaryWorkerAndBackground) {
 		release_latch.wait();
 		sched_getaffinity(0, sizeof(bg_set), &bg_set);
 		bg_nice = getpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)));
+		sampled_latch.arrive_and_wait();
 	});
 
 	registered_latch.wait();
@@ -236,6 +240,8 @@ TEST(KernelThread, SyntheticTopologyAllocationScalesAcrossCpus) {
 	EXPECT_TRUE(c4_1.gpu_shares_primary_smt);
 	EXPECT_EQ(c4_1.gpu_primary_cpus.size(), 1u);
 	EXPECT_EQ(c4_1.gpu_worker_cpus.size(), 1u);
+	EXPECT_FALSE(c4_1.gpu_pool_isolated);
+	EXPECT_EQ(c4_1.gpu_pool_worker_cpus.size(), 1u);
 	EXPECT_EQ(c4_1.guest_core6_cpus.size(), 1u);
 
 	const auto c4_2 = ComputeCoreAllocationPlan(make_smt(4, 0, 0, 0), 2, 2);
@@ -244,11 +250,15 @@ TEST(KernelThread, SyntheticTopologyAllocationScalesAcrossCpus) {
 	EXPECT_FALSE(c4_2.gpu_shares_primary_smt);
 	EXPECT_EQ(c4_2.gpu_primary_cpus.size(), 2u);
 	EXPECT_EQ(c4_2.gpu_worker_cpus.size(), 2u);
+	EXPECT_TRUE(c4_2.gpu_pool_isolated);
+	EXPECT_EQ(c4_2.gpu_pool_worker_cpus.size(), 1u);
 
 	// 6c/12t: scales from 1 core (SMT split) to 2 cores (whole primary core + 1 worker core).
 	const auto c6_min = ComputeCoreAllocationPlan(make_smt(6, 0, 0, 0), 1, 1);
 	EXPECT_EQ(c6_min.active_gpu_budget, 1);
 	EXPECT_TRUE(c6_min.gpu_shares_primary_smt);
+	EXPECT_FALSE(c6_min.gpu_pool_isolated);
+	EXPECT_EQ(c6_min.gpu_pool_worker_cpus.size(), 1u);
 	EXPECT_EQ(c6_min.guest_core_indices.size(), 5u);
 	EXPECT_EQ(c6_min.guest_core6_cpus.size(), 1u);
 
@@ -257,6 +267,8 @@ TEST(KernelThread, SyntheticTopologyAllocationScalesAcrossCpus) {
 	EXPECT_FALSE(c6_max.gpu_shares_primary_smt);
 	EXPECT_EQ(c6_max.gpu_primary_cpus.size(), 2u);
 	EXPECT_EQ(c6_max.gpu_worker_cpus.size(), 2u);
+	EXPECT_TRUE(c6_max.gpu_pool_isolated);
+	EXPECT_EQ(c6_max.gpu_pool_worker_cpus.size(), 1u);
 	EXPECT_EQ(c6_max.guest_core_indices.size(), 4u);
 
 	// 8c/16t: scales up to 3 GPU cores.
@@ -265,6 +277,8 @@ TEST(KernelThread, SyntheticTopologyAllocationScalesAcrossCpus) {
 	EXPECT_EQ(c8.active_gpu_budget, 3);
 	EXPECT_EQ(c8.gpu_primary_cpus.size(), 2u);
 	EXPECT_EQ(c8.gpu_worker_cpus.size(), 4u);
+	EXPECT_TRUE(c8.gpu_pool_isolated);
+	EXPECT_EQ(c8.gpu_pool_worker_cpus.size(), 3u);
 
 	// 12c/24t (2 CCDs, split at core 6): GPU workers stay on primary CCD, >=7 guest cores remain.
 	const auto c12_cores = make_smt(12, 6, 6, 0);

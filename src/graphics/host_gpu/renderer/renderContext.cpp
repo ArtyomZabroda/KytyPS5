@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/drawPrepPool.h"
 #include "graphics/presentation/videoOut.h"
 #include "libs/errno.h"
 
@@ -98,7 +99,11 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	if (GuestGpu::IsGpuThread()) {
 		m_command_scheduler.Wait(tick);
 	} else if (tick == m_command_scheduler.CurrentTick()) {
-		GetGpu().SendCommandSync([this, tick] { m_command_scheduler.Wait(tick); });
+		if (DrawPrepWorkerPool::IsWorkerThread()) {
+			DrawPrepWorkerPool::TryRunOnGpuThread([this, tick] { m_command_scheduler.Wait(tick); });
+		} else {
+			GetGpu().SendCommandSync([this, tick] { m_command_scheduler.Wait(tick); });
+		}
 	}
 	m_command_scheduler.WaitPriorityOperations(tick);
 	return true;

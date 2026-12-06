@@ -60,17 +60,9 @@ std::vector<size_t> RankCores(const std::vector<Thread::PhysicalCoreInfo>& cores
 	return ranked;
 }
 
-int RecommendedGpuWorkerCountForCores(int p) {
-	if (p <= 4) {
-		return 1;
-	}
-	if (p <= 6) {
-		return 2;
-	}
-	if (p <= 8) {
-		return 3;
-	}
-	return std::min(6, std::max(4, p / 3));
+constexpr bool IsGpuWorkerRole(Thread::HostThreadRole role) noexcept {
+	return role == Thread::HostThreadRole::GpuWorker ||
+	       role == Thread::HostThreadRole::GpuPoolWorker;
 }
 
 } // namespace
@@ -171,6 +163,14 @@ Thread::CoreAllocationPlan Thread::ComputeCoreAllocationPlan(
 				                            cores[idx].siblings.end());
 			}
 		}
+		if (plan.gpu_worker_cpus.size() >= 2) {
+			plan.gpu_pool_worker_cpus.assign(plan.gpu_worker_cpus.begin() + 1,
+			                                 plan.gpu_worker_cpus.end());
+			plan.gpu_pool_isolated = true;
+		} else {
+			plan.gpu_pool_worker_cpus = plan.gpu_worker_cpus;
+			plan.gpu_pool_isolated    = false;
+		}
 	}
 
 	for (size_t i = 0; i < p; ++i) {
@@ -238,6 +238,23 @@ Thread::CoreAllocationPlan Thread::ComputeCoreAllocationPlan(
 
 	return plan;
 }
+
+namespace {
+
+int RecommendedGpuWorkerCountForTopology(const std::vector<Thread::PhysicalCoreInfo>& cores) {
+	if (cores.empty()) {
+		return 0;
+	}
+	const auto [min_b, max_b] = Thread::ComputeGpuBudgetBounds(cores, 8);
+	(void)min_b;
+	if (max_b <= 0) {
+		return 0;
+	}
+	const auto plan = Thread::ComputeCoreAllocationPlan(cores, max_b, 8);
+	return std::clamp(static_cast<int>(plan.gpu_pool_worker_cpus.size()), 0, 6);
+}
+
+} // namespace
 
 int Thread::AdaptiveGpuBudgetController::Update(double gpu_primary_util,
                                                 double gpu_worker_util_cores, double guest_util,
@@ -358,7 +375,11 @@ public:
 
 	int RecommendedGpuWorkerCount() const {
 		std::lock_guard lock(m_mutex);
-		return RecommendedGpuWorkerCountForCores(static_cast<int>(m_cores.size()));
+		return RecommendedGpuWorkerCountForTopology(m_cores);
+	}
+
+	bool ShouldGpuPoolSpin() const noexcept {
+		return m_gpu_pool_isolated.load(std::memory_order_acquire);
 	}
 
 	bool HasTopology() const {
@@ -386,16 +407,18 @@ public:
 		        .insert_or_assign(tid,
 		                          HostEntry {pt, role, ReadThreadCpuNs(pt)})
 		        .second;
-		if (role == Thread::HostThreadRole::GpuWorker && inserted) {
+		if (IsGpuWorkerRole(role) && inserted) {
 			++m_active_gpu_workers;
+			if (role == Thread::HostThreadRole::GpuPoolWorker) {
+				++m_active_gpu_pool_workers;
+			}
 			RecomputePlanAndReapplyGpuUnlocked();
 		}
 		if (role == Thread::HostThreadRole::HostBackground && tid != 0) {
 			(void)setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 10);
 		}
 		ApplyHostAffinityUnlocked(pt, role);
-		if ((role == Thread::HostThreadRole::GpuPrimary ||
-		     role == Thread::HostThreadRole::GpuWorker) &&
+		if ((role == Thread::HostThreadRole::GpuPrimary || IsGpuWorkerRole(role)) &&
 		    !m_monitor_started) {
 			const auto [min_b, max_b] =
 			    Thread::ComputeGpuBudgetBounds(m_cores, std::max(1, m_active_gpu_workers));
@@ -410,8 +433,13 @@ public:
 	void UnregisterHostThread(uint64_t tid, Thread::HostThreadRole role) {
 		std::lock_guard lock(m_mutex);
 		const auto      erased = m_host_threads.erase(tid);
-		if (role == Thread::HostThreadRole::GpuWorker && erased > 0 && m_active_gpu_workers > 0) {
-			--m_active_gpu_workers;
+		if (IsGpuWorkerRole(role) && erased > 0) {
+			if (m_active_gpu_workers > 0) {
+				--m_active_gpu_workers;
+			}
+			if (role == Thread::HostThreadRole::GpuPoolWorker && m_active_gpu_pool_workers > 0) {
+				--m_active_gpu_pool_workers;
+			}
 			RecomputePlanAndReapplyGpuUnlocked();
 		}
 	}
@@ -473,7 +501,8 @@ public:
 		if (const auto it = m_host_threads.find(os_tid); it != m_host_threads.end()) {
 			switch (it->second.role) {
 				case Thread::HostThreadRole::GpuPrimary: return Thread::ThreadDomain::GpuPrimary;
-				case Thread::HostThreadRole::GpuWorker: return Thread::ThreadDomain::GpuWorker;
+				case Thread::HostThreadRole::GpuWorker:
+				case Thread::HostThreadRole::GpuPoolWorker: return Thread::ThreadDomain::GpuWorker;
 				case Thread::HostThreadRole::HostBackground:
 					return Thread::ThreadDomain::Background;
 			}
@@ -567,8 +596,16 @@ private:
 	}
 
 	void UpdateMasksFromPlanUnlocked() {
-		m_gpu_primary_mask     = BuildCpuSetFromList(m_plan.gpu_primary_cpus);
-		m_gpu_worker_mask      = BuildCpuSetFromList(m_plan.gpu_worker_cpus);
+		m_gpu_primary_mask = BuildCpuSetFromList(m_plan.gpu_primary_cpus);
+		if (m_plan.gpu_pool_isolated && m_active_gpu_pool_workers > 0) {
+			m_gpu_worker_mask      = BuildCpuSetFromList({m_plan.gpu_worker_cpus[0]});
+			m_gpu_pool_worker_mask = BuildCpuSetFromList(m_plan.gpu_pool_worker_cpus);
+			m_gpu_pool_isolated.store(true, std::memory_order_release);
+		} else {
+			m_gpu_worker_mask      = BuildCpuSetFromList(m_plan.gpu_worker_cpus);
+			m_gpu_pool_worker_mask = BuildCpuSetFromList(m_plan.gpu_pool_worker_cpus);
+			m_gpu_pool_isolated.store(false, std::memory_order_release);
+		}
 		m_guest_all_mask       = BuildCpuSetFromList(m_plan.guest_all_cpus);
 		m_guest_pool_mask      = BuildCpuSetFromList(m_plan.guest_pool_cpus);
 		m_guest_core6_mask     = BuildCpuSetFromList(m_plan.guest_core6_cpus);
@@ -581,6 +618,8 @@ private:
 				return LowestCpuInList(m_plan.gpu_primary_cpus);
 			case Thread::HostThreadRole::GpuWorker:
 				return LowestCpuInList(m_plan.gpu_worker_cpus);
+			case Thread::HostThreadRole::GpuPoolWorker:
+				return LowestCpuInList(m_plan.gpu_pool_worker_cpus);
 			case Thread::HostThreadRole::HostBackground: return -1;
 		}
 		return -1;
@@ -596,6 +635,12 @@ private:
 			case Thread::HostThreadRole::GpuWorker:
 				if (CPU_COUNT(&m_gpu_worker_mask) > 0) {
 					pthread_setaffinity_np(pt, sizeof(m_gpu_worker_mask), &m_gpu_worker_mask);
+				}
+				break;
+			case Thread::HostThreadRole::GpuPoolWorker:
+				if (CPU_COUNT(&m_gpu_pool_worker_mask) > 0) {
+					pthread_setaffinity_np(pt, sizeof(m_gpu_pool_worker_mask),
+					                       &m_gpu_pool_worker_mask);
 				}
 				break;
 			case Thread::HostThreadRole::HostBackground:
@@ -656,8 +701,7 @@ private:
 		UpdateMasksFromPlanUnlocked();
 		for (const auto& [tid, entry]: m_host_threads) {
 			(void)tid;
-			if (entry.role == Thread::HostThreadRole::GpuPrimary ||
-			    entry.role == Thread::HostThreadRole::GpuWorker) {
+			if (entry.role == Thread::HostThreadRole::GpuPrimary || IsGpuWorkerRole(entry.role)) {
 				ApplyHostAffinityUnlocked(entry.pt, entry.role);
 			}
 		}
@@ -713,7 +757,7 @@ private:
 			for (auto& [tid, entry]: m_host_threads) {
 				(void)tid;
 				if (entry.role != Thread::HostThreadRole::GpuPrimary &&
-				    entry.role != Thread::HostThreadRole::GpuWorker) {
+				    !IsGpuWorkerRole(entry.role)) {
 					continue;
 				}
 				const uint64_t cur_ns = ReadThreadCpuNs(entry.pt);
@@ -765,13 +809,16 @@ private:
 	std::thread                             m_monitor_thread;
 	bool                                    m_monitor_started        = false;
 	bool                                    m_stop_monitor           = false;
-	int                                     m_active_gpu_workers     = 0;
-	int                                     m_current_budget         = 0;
-	double                                  m_last_primary_util      = 0.0;
-	double                                  m_last_worker_util_cores = 0.0;
+	int                                     m_active_gpu_workers      = 0;
+	int                                     m_active_gpu_pool_workers = 0;
+	int                                     m_current_budget          = 0;
+	double                                  m_last_primary_util       = 0.0;
+	double                                  m_last_worker_util_cores  = 0.0;
+	std::atomic<bool>                       m_gpu_pool_isolated {false};
 	cpu_set_t                               m_allowed {};
 	cpu_set_t                               m_gpu_primary_mask {};
 	cpu_set_t                               m_gpu_worker_mask {};
+	cpu_set_t                               m_gpu_pool_worker_mask {};
 	cpu_set_t                               m_guest_all_mask {};
 	cpu_set_t                               m_guest_pool_mask {};
 	cpu_set_t                               m_guest_core6_mask {};
@@ -900,7 +947,11 @@ public:
 
 	int RecommendedGpuWorkerCount() const {
 		std::lock_guard lock(m_mutex);
-		return RecommendedGpuWorkerCountForCores(static_cast<int>(m_cores.size()));
+		return RecommendedGpuWorkerCountForTopology(m_cores);
+	}
+
+	bool ShouldGpuPoolSpin() const noexcept {
+		return m_gpu_pool_isolated.load(std::memory_order_acquire);
 	}
 
 	Thread::CoreSchedulerStats GetStats() const {
@@ -926,7 +977,8 @@ public:
 		if (const auto it = m_host_threads.find(os_tid); it != m_host_threads.end()) {
 			switch (it->second.role) {
 				case Thread::HostThreadRole::GpuPrimary: return Thread::ThreadDomain::GpuPrimary;
-				case Thread::HostThreadRole::GpuWorker: return Thread::ThreadDomain::GpuWorker;
+				case Thread::HostThreadRole::GpuWorker:
+				case Thread::HostThreadRole::GpuPoolWorker: return Thread::ThreadDomain::GpuWorker;
 				case Thread::HostThreadRole::HostBackground:
 					return Thread::ThreadDomain::Background;
 			}
@@ -953,13 +1005,15 @@ public:
 		}
 		m_host_threads.insert_or_assign(
 		    tid, HostEntry {dup, role, ReadThreadCpuNsWin(dup)});
-		if (role == Thread::HostThreadRole::GpuWorker && inserted) {
+		if (IsGpuWorkerRole(role) && inserted) {
 			++m_active_gpu_workers;
+			if (role == Thread::HostThreadRole::GpuPoolWorker) {
+				++m_active_gpu_pool_workers;
+			}
 			RecomputePlanAndReapplyUnlocked(false);
 		}
 		const int assigned = ApplyHostAffinityUnlocked(dup, role);
-		if ((role == Thread::HostThreadRole::GpuPrimary ||
-		     role == Thread::HostThreadRole::GpuWorker) &&
+		if ((role == Thread::HostThreadRole::GpuPrimary || IsGpuWorkerRole(role)) &&
 		    !m_monitor_started) {
 			const auto [min_b, max_b] =
 			    Thread::ComputeGpuBudgetBounds(m_cores, std::max(1, m_active_gpu_workers));
@@ -981,8 +1035,13 @@ public:
 			CloseHandle(it->second.handle);
 		}
 		m_host_threads.erase(it);
-		if (role == Thread::HostThreadRole::GpuWorker && m_active_gpu_workers > 0) {
-			--m_active_gpu_workers;
+		if (IsGpuWorkerRole(role)) {
+			if (m_active_gpu_workers > 0) {
+				--m_active_gpu_workers;
+			}
+			if (role == Thread::HostThreadRole::GpuPoolWorker && m_active_gpu_pool_workers > 0) {
+				--m_active_gpu_pool_workers;
+			}
 			RecomputePlanAndReapplyUnlocked(false);
 		}
 	}
@@ -1062,6 +1121,7 @@ private:
 		(void)max_b;
 		m_current_budget = min_b;
 		m_plan           = Thread::ComputeCoreAllocationPlan(m_cores, m_current_budget, 0);
+		m_gpu_pool_isolated.store(false, std::memory_order_release);
 		if (m_plan.active_gpu_budget > 0 && ApplyProcessDefaultGuestSetsUnlocked()) {
 			m_valid = true;
 		}
@@ -1072,7 +1132,8 @@ private:
 			case Thread::HostThreadRole::GpuPrimary:
 				SetThreadPriority(thread_handle, THREAD_PRIORITY_ABOVE_NORMAL);
 				break;
-			case Thread::HostThreadRole::GpuWorker: break;
+			case Thread::HostThreadRole::GpuWorker:
+			case Thread::HostThreadRole::GpuPoolWorker: break;
 			case Thread::HostThreadRole::HostBackground:
 				SetThreadPriority(thread_handle, THREAD_PRIORITY_BELOW_NORMAL);
 				break;
@@ -1098,7 +1159,15 @@ private:
 				return ApplyWindowsCpuSetsToThread(thread_handle, m_plan.gpu_primary_cpus,
 				                                   m_set_id_to_logical);
 			case Thread::HostThreadRole::GpuWorker:
+				if (m_plan.gpu_pool_isolated && m_active_gpu_pool_workers > 0) {
+					const std::vector<int> isolated {m_plan.gpu_worker_cpus[0]};
+					return ApplyWindowsCpuSetsToThread(thread_handle, isolated,
+					                                   m_set_id_to_logical);
+				}
 				return ApplyWindowsCpuSetsToThread(thread_handle, m_plan.gpu_worker_cpus,
+				                                   m_set_id_to_logical);
+			case Thread::HostThreadRole::GpuPoolWorker:
+				return ApplyWindowsCpuSetsToThread(thread_handle, m_plan.gpu_pool_worker_cpus,
 				                                   m_set_id_to_logical);
 			case Thread::HostThreadRole::HostBackground:
 				(void)ApplyWindowsCpuSetsToThread(thread_handle, m_plan.host_background_cpus,
@@ -1113,6 +1182,8 @@ private:
 		    Thread::ComputeCoreAllocationPlan(m_cores, m_current_budget, m_active_gpu_workers);
 		m_current_budget = new_plan.active_gpu_budget;
 		m_plan           = new_plan;
+		m_gpu_pool_isolated.store(m_plan.gpu_pool_isolated && m_active_gpu_pool_workers > 0,
+		                          std::memory_order_release);
 		if (include_guest_process_default) {
 			(void)ApplyProcessDefaultGuestSetsUnlocked();
 		}
@@ -1160,7 +1231,7 @@ private:
 			for (auto& [tid, entry]: m_host_threads) {
 				(void)tid;
 				if (entry.role != Thread::HostThreadRole::GpuPrimary &&
-				    entry.role != Thread::HostThreadRole::GpuWorker) {
+				    !IsGpuWorkerRole(entry.role)) {
 					continue;
 				}
 				const uint64_t cur_ns = ReadThreadCpuNsWin(entry.handle);
@@ -1211,10 +1282,12 @@ private:
 	bool                                    m_valid                  = false;
 	bool                                    m_monitor_started        = false;
 	bool                                    m_stop_monitor           = false;
-	int                                     m_active_gpu_workers     = 0;
-	int                                     m_current_budget         = 0;
-	double                                  m_last_primary_util      = 0.0;
-	double                                  m_last_worker_util_cores = 0.0;
+	int                                     m_active_gpu_workers      = 0;
+	int                                     m_active_gpu_pool_workers = 0;
+	int                                     m_current_budget          = 0;
+	double                                  m_last_primary_util       = 0.0;
+	double                                  m_last_worker_util_cores  = 0.0;
+	std::atomic<bool>                       m_gpu_pool_isolated {false};
 	std::vector<Thread::PhysicalCoreInfo>   m_cores;
 	std::unordered_map<int, int>            m_set_id_to_logical;
 	Thread::CoreAllocationPlan              m_plan;
@@ -1271,6 +1344,16 @@ int Thread::GetRecommendedGpuWorkerCount() {
 	return WindowsCoreScheduler::Instance().RecommendedGpuWorkerCount();
 #else
 	return 1;
+#endif
+}
+
+bool Thread::ShouldGpuPoolSpin() {
+#ifdef __linux__
+	return CoreScheduler::Instance().ShouldGpuPoolSpin();
+#elif KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	return WindowsCoreScheduler::Instance().ShouldGpuPoolSpin();
+#else
+	return false;
 #endif
 }
 

@@ -120,6 +120,7 @@ public:
 private:
 	void ProcessPm4(Pm4Execution& execution);
 	void SuspendPm4();
+	void FlushDrawBatch();
 	void                CountDraw();
 	uint32_t            NumInstances();
 	const void*         IndexAddress(uint32_t first_index) const;
@@ -146,6 +147,25 @@ private:
 	uint32_t       m_draws                       = 0; // Since the buffer start or CountDraw's flush
 	uint64_t       m_synthetic_occlusion_counter = 0;
 	bool           m_predicate_skip              = false;
+
+	static constexpr size_t MAX_DRAW_BATCH     = 32;
+	static constexpr size_t MIN_PARALLEL_BATCH = 8;
+	struct alignas(64) DrawBatchItem {
+		DrawIndexArgs                          args {};
+		DrawAutoArgs                           auto_args {};
+		HW::Context                            ctx;
+		HW::UserConfig                         ucfg;
+		HW::Shader                             sh_ctx;
+		DrawRenderState                        state;
+		ShaderRecompiler::IR::ResourceSnapshot vs_resources;
+		ShaderRecompiler::IR::ResourceSnapshot ps_resources;
+		bool                                   is_auto  = false;
+		bool                                   prepared = false;
+	};
+	std::vector<DrawBatchItem>                  m_draw_batch_storage;
+	size_t                                      m_draw_batch_count  = 0;
+	uint64_t                                    m_draw_batch_rt_gen = 0;
+	std::vector<PipelineCache::ReadOnlyScratch> m_worker_scratch;
 };
 
 } // namespace Libs::Graphics

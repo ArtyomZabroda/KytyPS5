@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -52,6 +53,7 @@ struct ShaderMapEntry {
 
 static std::unique_ptr<std::unordered_map<uint64_t, ShaderMapEntry>> g_shader_map;
 static std::mutex                                                      g_shader_map_mutex;
+static std::atomic<uint64_t>                                           g_shader_map_generation {1};
 
 void ShaderInit() {
 	EXIT_IF(g_shader_map != nullptr);
@@ -90,15 +92,32 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	    ShaderReadVertexMetadata(data, HW::UserSgprInfo::SGPRS_MAX, mapped.vertex);
 	std::scoped_lock lock(g_shader_map_mutex);
 	(*g_shader_map)[addr] = {mapped, hash};
+	g_shader_map_generation.fetch_add(1, std::memory_order_release);
 }
 
-static ShaderMapEntry ShaderGetMappedData(uint64_t addr, const char* label) {
+static const ShaderMapEntry& ShaderGetMappedData(uint64_t addr, const char* label) {
 	EXIT_IF(g_shader_map == nullptr);
+
+	struct CacheSlot {
+		uint64_t       generation = 0;
+		uint64_t       addr       = 0;
+		ShaderMapEntry entry {};
+	};
+	static thread_local std::array<CacheSlot, 128> tls_cache {};
+
+	const auto gen  = g_shader_map_generation.load(std::memory_order_acquire);
+	auto&      slot = tls_cache[(addr >> 6u) & 127u];
+	if (slot.generation == gen && slot.addr == addr) {
+		return slot.entry;
+	}
 
 	std::scoped_lock lock(g_shader_map_mutex);
 
 	if (auto iter = g_shader_map->find(addr); iter != g_shader_map->end()) {
-		return iter->second;
+		slot.generation = gen;
+		slot.addr       = addr;
+		slot.entry      = iter->second;
+		return slot.entry;
 	}
 
 	EXIT("%s shader=0x%016" PRIx64 " is missing from ShaderMap\n", label, addr);

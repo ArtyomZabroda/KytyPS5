@@ -205,8 +205,33 @@ public:
 		bool                    uses_image_heap       = false;
 	};
 
+	struct ProgramKey {
+		ShaderType            stage           = ShaderType::Unknown;
+		uint64_t              hash            = 0;
+		uint32_t              user_data_count = 0;
+		std::vector<uint32_t> static_state;
+
+		bool operator==(const ProgramKey&) const = default;
+	};
+
+	struct ReadOnlyScratch {
+		ProgramKey                                   key;
+		ShaderRecompiler::IR::ResourceSpecialization specialization;
+	};
+
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
+	// Thread-safe read-only lookup & resource materialization for parallel draw prep.
+	// Returns false on cache miss, tessellation, mesh, indirect draw, call_source, or image_heap.
+	[[nodiscard]] bool TryPrepareGraphicsProgramsReadOnly(
+	    const HW::Context& context, const HW::UserConfig& user_config, const HW::Shader& shaders,
+	    DrawRenderState& state, ShaderRecompiler::IR::ResourceSnapshot& vs_resources,
+	    ShaderRecompiler::IR::ResourceSnapshot& ps_resources, ReadOnlyScratch& scratch) const;
+	void InvalidateLastStageCaches() noexcept {
+		m_last_ps.ctx     = nullptr;
+		m_last_ps.program = nullptr;
+		m_last_vs.program = nullptr;
+	}
 	// Null skips the dispatch.
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
@@ -231,15 +256,6 @@ private:
 		template <bool HasCalls>
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
 		                         ShaderRecompiler::IR::PushData::Window  push_data);
-	};
-
-	struct ProgramKey {
-		ShaderType            stage           = ShaderType::Unknown;
-		uint64_t              hash            = 0;
-		uint32_t              user_data_count = 0;
-		std::vector<uint32_t> static_state;
-
-		bool operator==(const ProgramKey&) const = default;
 	};
 
 	// Variants of one source share a bucket; ProgramKey equality compares the state.

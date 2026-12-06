@@ -192,6 +192,7 @@ public:
 	[[nodiscard]] HW::Shader&       GetShaders() const noexcept { return *m_shaders; }
 
 private:
+	friend class CommandProcessor;
 	explicit CommandBuffer(CommandScheduler& scheduler);
 	void Bind(HW::Context& registers, HW::UserConfig& user_config, HW::Shader& shaders) noexcept {
 		m_registers   = &registers;
@@ -260,8 +261,10 @@ public:
 
 private:
 	// False, with nothing drawn, when the draw's indirect records need CPU counts.
-	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args);
-	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args);
+	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
+	               DrawRenderState* preprepared_state = nullptr);
+	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
+	              DrawRenderState* preprepared_state = nullptr);
 
 	struct GraphicsBindings {
 		std::array<PreparedBindings, 3> vertex;
@@ -277,7 +280,7 @@ private:
 	[[nodiscard]] bool CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo& draw,
 	                                    const DrawEmitInfo& emit, const DrawRenderState& state);
 	[[nodiscard]] bool PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
-	                                          DrawRenderState& state);
+	                                          DrawRenderState& state, bool programs_prepared = false);
 	void               ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
 	                                       const DrawRenderState& state, const DrawEmitInfo& emit,
 	                                       const DrawIndexBufferSource& index_source);
@@ -351,7 +354,7 @@ private:
 		uint64_t epoch       = 0;
 		bool     span_holes  = false;
 	};
-	static constexpr uint32_t CLAMP_CACHE_BITS = 7;
+	static constexpr uint32_t CLAMP_CACHE_BITS = 10;
 
 	struct CommittedSpan {
 		uint64_t start    = 0;
@@ -359,7 +362,15 @@ private:
 		uint64_t epoch    = 0;
 		bool     hit_hole = false;
 	};
-	static constexpr uint32_t COMMITTED_SPAN_BITS = 8;
+	static constexpr uint32_t COMMITTED_SPAN_BITS = 10;
+
+	struct CachedTextureBinding {
+		std::array<uint64_t, 2>               resource_key {};
+		ShaderRecompiler::IR::DescriptorValue value {};
+		TextureBinding                        binding {};
+		bool                                  valid = false;
+	};
+	static constexpr uint32_t TEXTURE_BINDING_CACHE_BITS = 10;
 
 	RenderContext&                        m_context;
 	bool                                  m_lod_stats = Config::LodStatsEnabled();
@@ -368,8 +379,9 @@ private:
 	DrawTargets                           m_targets;
 	CachedRenderTargets                   m_cached_rt;
 	CachedIndexBuffer                     m_cached_ib;
-	std::array<CachedClampRange, 1u << CLAMP_CACHE_BITS>    m_clamp_cache {};
-	std::array<CommittedSpan, 1u << COMMITTED_SPAN_BITS>    m_committed_spans {};
+	std::array<CachedClampRange, 1u << CLAMP_CACHE_BITS>       m_clamp_cache {};
+	std::array<CommittedSpan, 1u << COMMITTED_SPAN_BITS>       m_committed_spans {};
+	std::array<CachedTextureBinding, 1u << TEXTURE_BINDING_CACHE_BITS> m_texture_binding_cache {};
 	bool                                  m_rt_cache_hit            = false;
 	uint64_t                              m_last_ps_bindings_epoch  = 0;
 	const ShaderModule*                   m_last_ps_bindings_module = nullptr;

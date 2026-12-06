@@ -1,0 +1,214 @@
+#include "graphics/host_gpu/renderer/drawPrepPool.h"
+
+#include "common/profiler.h"
+#include "common/threads.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
+namespace Libs::Graphics {
+
+namespace {
+
+constexpr size_t kChunkSize = 2;
+
+size_t ResolveWorkerCount() {
+	if (const char* env = std::getenv("KYTY_DRAW_PREP_WORKERS"); env != nullptr) {
+		char*      end = nullptr;
+		const long val = std::strtol(env, &end, 10);
+		if (end != env) {
+			return static_cast<size_t>(std::clamp<long>(val, 0, 6));
+		}
+	}
+	return static_cast<size_t>(std::clamp(Common::Thread::GetRecommendedGpuWorkerCount(), 0, 6));
+}
+
+inline void CpuPause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+	_mm_pause();
+#endif
+}
+
+} // namespace
+
+DrawPrepWorkerPool::DrawPrepWorkerPool() {
+	const size_t count = ResolveWorkerCount();
+	m_workers.reserve(count);
+	for (size_t i = 0; i < count; ++i) {
+		m_workers.emplace_back(
+		    [this, i](std::stop_token stop) { WorkerLoop(std::move(stop), i); });
+	}
+}
+
+DrawPrepWorkerPool::~DrawPrepWorkerPool() {
+	{
+		std::lock_guard lock(m_mutex);
+		m_stopping.store(true, std::memory_order_release);
+		m_generation.fetch_add(1, std::memory_order_seq_cst);
+	}
+	m_cv.notify_all();
+	for (auto& worker: m_workers) {
+		worker.request_stop();
+		if (worker.joinable()) {
+			worker.join();
+		}
+	}
+}
+
+namespace {
+thread_local DrawPrepWorkerPool* t_current_pool = nullptr;
+
+struct ScopedCurrentPool {
+	explicit ScopedCurrentPool(DrawPrepWorkerPool* pool) noexcept : prev(t_current_pool) { t_current_pool = pool; }
+	~ScopedCurrentPool() { t_current_pool = prev; }
+	DrawPrepWorkerPool* prev;
+};
+} // namespace
+
+bool DrawPrepWorkerPool::IsWorkerThread() noexcept {
+	return t_current_pool != nullptr;
+}
+
+bool DrawPrepWorkerPool::TryRunOnGpuThread(Common::UniqueFunction<void>&& fn) {
+	DrawPrepWorkerPool* const pool = t_current_pool;
+	if (pool == nullptr) {
+		return false;
+	}
+	FaultRequest req;
+	req.fn = std::move(fn);
+	{
+		std::lock_guard lock(pool->m_fault_mutex);
+		pool->m_fault_queue.push_back(&req);
+		pool->m_has_fault_requests.store(true, std::memory_order_release);
+	}
+	pool->m_fault_cv.notify_one();
+
+	std::unique_lock lock(req.mutex);
+	req.cv.wait(lock, [&req] { return req.done; });
+	return true;
+}
+
+void DrawPrepWorkerPool::ServiceFaultRequests() {
+	for (;;) {
+		FaultRequest* req = nullptr;
+		{
+			std::lock_guard lock(m_fault_mutex);
+			if (m_fault_queue.empty()) {
+				m_has_fault_requests.store(false, std::memory_order_release);
+				return;
+			}
+			req = m_fault_queue.front();
+			m_fault_queue.pop_front();
+			if (m_fault_queue.empty()) {
+				m_has_fault_requests.store(false, std::memory_order_release);
+			}
+		}
+		req->fn();
+		{
+			std::lock_guard lock(req->mutex);
+			req->done = true;
+		}
+		req->cv.notify_one();
+	}
+}
+
+void DrawPrepWorkerPool::DrainWork(size_t worker_idx) {
+	const size_t total = m_count;
+	TaskFn const fn    = m_task_fn;
+	void* const  ctx   = m_task_ctx;
+	for (;;) {
+		const size_t begin = m_next_index.fetch_add(kChunkSize, std::memory_order_relaxed);
+		if (begin >= total) {
+			break;
+		}
+		const size_t end = std::min(begin + kChunkSize, total);
+		for (size_t i = begin; i < end; ++i) {
+			fn(ctx, worker_idx, i);
+			if (worker_idx == m_workers.size() && m_has_fault_requests.load(std::memory_order_acquire)) {
+				ServiceFaultRequests();
+			}
+		}
+	}
+}
+
+void DrawPrepWorkerPool::WorkerLoop(std::stop_token stop, size_t worker_idx) {
+	KYTY_PROFILER_THREAD("Thread_DrawPrep");
+	Common::Thread::ScopedHostThreadRole role(Common::Thread::HostThreadRole::GpuPoolWorker);
+	ScopedCurrentPool                     pool_scope(this);
+
+	uint64_t seen_generation = 0;
+	for (;;) {
+		bool got_work = false;
+		if (Common::Thread::ShouldGpuPoolSpin()) {
+			const auto spin_start = std::chrono::steady_clock::now();
+			for (;;) {
+				for (int spin = 0; spin < 128; ++spin) {
+					if (m_stopping.load(std::memory_order_acquire) || stop.stop_requested()) {
+						return;
+					}
+					if (m_generation.load(std::memory_order_acquire) != seen_generation) {
+						got_work = true;
+						break;
+					}
+					CpuPause();
+				}
+				if (got_work ||
+				    std::chrono::steady_clock::now() - spin_start >= std::chrono::microseconds(40)) {
+					break;
+				}
+			}
+		}
+
+		if (!got_work) {
+			std::unique_lock lock(m_mutex);
+			m_sleeping_workers.fetch_add(1, std::memory_order_seq_cst);
+			m_cv.wait(lock, [this, &stop, seen_generation] {
+				return m_stopping.load(std::memory_order_acquire) || stop.stop_requested() ||
+				       m_generation.load(std::memory_order_acquire) != seen_generation;
+			});
+			m_sleeping_workers.fetch_sub(1, std::memory_order_relaxed);
+		}
+
+		if (m_stopping.load(std::memory_order_acquire) || stop.stop_requested()) {
+			return;
+		}
+		seen_generation = m_generation.load(std::memory_order_acquire);
+
+		DrainWork(worker_idx);
+		m_active_workers.fetch_sub(1, std::memory_order_release);
+	}
+}
+
+void DrawPrepWorkerPool::Dispatch(size_t count, TaskFn fn, void* ctx) {
+	m_task_fn  = fn;
+	m_task_ctx = ctx;
+	m_count    = count;
+	m_next_index.store(0, std::memory_order_relaxed);
+	m_active_workers.store(m_workers.size(), std::memory_order_release);
+
+	m_generation.fetch_add(1, std::memory_order_seq_cst);
+	if (m_sleeping_workers.load(std::memory_order_seq_cst) != 0) {
+		{
+			std::lock_guard lock(m_mutex);
+		}
+		m_cv.notify_all();
+	}
+
+	DrainWork(m_workers.size());
+
+	while (m_active_workers.load(std::memory_order_acquire) != 0) {
+		if (m_has_fault_requests.load(std::memory_order_acquire)) {
+			ServiceFaultRequests();
+		} else {
+			CpuPause();
+		}
+	}
+	ServiceFaultRequests();
+}
+
+} // namespace Libs::Graphics

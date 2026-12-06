@@ -36,6 +36,7 @@ enum class GuestThreadTier {
 enum class HostThreadRole {
 	GpuPrimary,
 	GpuWorker,
+	GpuPoolWorker,
 	HostBackground,
 };
 
@@ -74,6 +75,7 @@ struct PhysicalCoreInfo {
 struct CoreAllocationPlan {
 	std::vector<int>    gpu_primary_cpus;
 	std::vector<int>    gpu_worker_cpus;
+	std::vector<int>    gpu_pool_worker_cpus;
 	std::vector<int>    guest_all_cpus;
 	std::vector<int>    guest_pool_cpus;
 	std::vector<int>    guest_core6_cpus;
@@ -83,6 +85,7 @@ struct CoreAllocationPlan {
 	int                 gpu_budget_max         = 0;
 	int                 active_gpu_budget      = 0;
 	bool                gpu_shares_primary_smt = false;
+	bool                gpu_pool_isolated      = false;
 };
 
 std::pair<int, int> ComputeGpuBudgetBounds(const std::vector<PhysicalCoreInfo>& cores,
@@ -101,7 +104,8 @@ private:
 	int m_down_streak = 0;
 };
 
-int GetRecommendedGpuWorkerCount();
+int                GetRecommendedGpuWorkerCount();
+bool               ShouldGpuPoolSpin();
 CoreSchedulerStats GetCoreSchedulerStats();
 ThreadDomain       ClassifyThreadDomain(uint64_t os_tid);
 

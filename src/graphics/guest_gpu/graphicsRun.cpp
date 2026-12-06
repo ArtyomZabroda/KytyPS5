@@ -98,6 +98,22 @@ uint64_t ElapsedNs(std::chrono::steady_clock::time_point t0) {
 	                                 .count());
 }
 
+constexpr auto MakeBatchSafeTable() {
+	std::array<bool, 256> table {};
+	for (const uint32_t opcode:
+	     {Pm4::IT_NOP, Pm4::IT_SET_BASE, Pm4::IT_INDEX_BASE, Pm4::IT_INDEX_BUFFER_SIZE,
+	      Pm4::IT_INDEX_TYPE, Pm4::IT_NUM_INSTANCES, Pm4::IT_SET_CONTEXT_REG, Pm4::IT_SET_SH_REG,
+	      Pm4::IT_SET_UCONFIG_REG, Pm4::IT_SET_UCONFIG_REG_INDEX,
+	      Pm4::IT_SET_CONTEXT_REG_INDIRECT, Pm4::IT_SET_SH_REG_INDIRECT,
+	      Pm4::IT_SET_UCONFIG_REG_INDIRECT, Pm4::IT_DRAW_INDEX_2, Pm4::IT_DRAW_INDEX_OFFSET_2,
+	      Pm4::IT_DRAW_INDEX_AUTO, Pm4::IT_DRAW_INDEX_MULTI_INST, Pm4::IT_INDIRECT_BUFFER}) {
+		table[opcode] = true;
+	}
+	return table;
+}
+
+constinit const std::array<bool, 256> g_cp_op_batch_safe = MakeBatchSafeTable();
+
 } // namespace
 
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
@@ -244,6 +260,7 @@ CommandProcessor& GuestGpu::GetProcessor(uint32_t queue_id) {
 }
 
 void CommandProcessor::Reset() {
+	FlushDrawBatch();
 	m_sh_ctx.Reset();
 	m_ucfg.Reset();
 	m_ctx.Reset();
@@ -300,6 +317,7 @@ void CommandProcessor::BufferInit() {
 }
 
 void CommandProcessor::BufferFlush() {
+	FlushDrawBatch();
 	m_renderer.GetBufferCache().FlushAsyncDownloads();
 	GetScheduler().Flush();
 	// The occlusion counters reach a guest that polls them without waiting for a later fence.
@@ -307,6 +325,7 @@ void CommandProcessor::BufferFlush() {
 }
 
 void CommandProcessor::BufferWait() {
+	FlushDrawBatch();
 	BufferInit();
 	GetScheduler().Finish();
 }
@@ -689,6 +708,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	const bool debug_dump = graphics_debug_dump_enabled();
 	while (!execution.m_buffer_stack.empty()) {
 		if (g_gpu_state != nullptr) {
+			if (m_draw_batch_count > 0 && g_gpu_state->HasPendingCommands()) {
+				FlushDrawBatch();
+			}
 			g_gpu_state->ProcessCommands();
 		}
 		auto& cursor = execution.m_buffer_stack.back();
@@ -742,6 +764,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			EXIT("unknown op\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32 "\n", offset, packet_header);
 		}
 
+		if (m_draw_batch_count > 0 && (!g_cp_op_keeps_draw_window[opcode] || !g_cp_op_batch_safe[opcode])) {
+			FlushDrawBatch();
+		}
 		if (!g_cp_op_keeps_draw_window[opcode]) {
 			m_renderer.GetBufferCache().EndDrawWindow();
 		}
@@ -749,6 +774,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {
+			FlushDrawBatch();
 			return;
 		}
 		cursor.offset_dw += packet_dw;
@@ -763,6 +789,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			execution.m_next_buffer = {};
 		}
 	}
+	FlushDrawBatch();
 }
 
 void CommandProcessor::SetIndexType(uint32_t index_type_and_size) {
@@ -859,13 +886,82 @@ void CommandProcessor::CountDraw() {
 	m_draws++;
 }
 
+void CommandProcessor::FlushDrawBatch() {
+	if (m_draw_batch_count == 0) {
+		return;
+	}
+	const size_t count = m_draw_batch_count;
+	m_draw_batch_count = 0;
+
+	auto& pool = m_renderer.GetDrawPrepPool();
+	if (count >= MIN_PARALLEL_BATCH && pool.WorkerCount() > 0) {
+		auto& pipeline_cache = m_renderer.GetPipelineCache();
+		if (m_worker_scratch.size() < pool.WorkerCount() + 1) {
+			m_worker_scratch.resize(pool.WorkerCount() + 1);
+		}
+		pool.ParallelFor(count, [&](size_t worker_idx, size_t i) {
+			auto& item    = m_draw_batch_storage[i];
+			item.state    = DrawRenderState {};
+			item.prepared = pipeline_cache.TryPrepareGraphicsProgramsReadOnly(
+			    item.ctx, item.ucfg, item.sh_ctx, item.state, item.vs_resources, item.ps_resources,
+			    m_worker_scratch[worker_idx]);
+		});
+		pipeline_cache.InvalidateLastStageCaches();
+	}
+
+	auto& cmd      = CurrentBuffer();
+	auto& executor = m_renderer.GetRenderExecutor();
+	for (size_t i = 0; i < count; ++i) {
+		auto& item = m_draw_batch_storage[i];
+		cmd.Bind(item.ctx, item.ucfg, item.sh_ctx);
+		CountDraw();
+		if (item.is_auto) {
+			executor.DrawAuto(cmd, item.auto_args, item.prepared ? &item.state : nullptr);
+		} else {
+			executor.DrawIndex(cmd, item.args, item.prepared ? &item.state : nullptr);
+		}
+	}
+	cmd.Bind(m_ctx, m_ucfg, m_sh_ctx);
+}
+
 void CommandProcessor::DrawIndex(DrawIndexArgs args) {
-	CountDraw();
 	args.index_type_and_size = m_index_type_and_size;
 	if (args.instance_count == 0) {
 		args.instance_count = NumInstances();
 	}
-	m_renderer.GetRenderExecutor().DrawIndex(CurrentBuffer(), args);
+	const bool can_batch =
+	    !IsAsyncComputeQueue() && m_renderer.GetDrawPrepPool().WorkerCount() > 0 &&
+	    &CurrentBuffer().GetRegisters() == &m_ctx && args.indirect.address == 0 &&
+	    args.index_count > 0 && args.instance_count > 0 &&
+	    static_cast<Prospero::IndexType>(args.index_type_and_size) != Prospero::IndexType::kIndex8 &&
+	    !graphics_debug_dump_enabled();
+	if (!can_batch) {
+		FlushDrawBatch();
+		CountDraw();
+		m_renderer.GetRenderExecutor().DrawIndex(CurrentBuffer(), args);
+		return;
+	}
+	if (m_draw_batch_count > 0 && m_ctx.RtGen() != m_draw_batch_rt_gen) {
+		FlushDrawBatch();
+	}
+	if (m_draw_batch_count == 0) {
+		m_draw_batch_rt_gen = m_ctx.RtGen();
+	}
+	if (m_draw_batch_storage.size() < MAX_DRAW_BATCH) {
+		m_draw_batch_storage.resize(MAX_DRAW_BATCH);
+	}
+	auto& item    = m_draw_batch_storage[m_draw_batch_count++];
+	item.args     = args;
+	item.is_auto  = false;
+	item.ctx      = m_ctx;
+	item.ucfg     = m_ucfg;
+	item.sh_ctx   = m_sh_ctx;
+	item.prepared = false;
+
+	if (m_draw_batch_count == MAX_DRAW_BATCH ||
+	    (m_flush_draws > 0 && m_draws + m_draw_batch_count >= m_flush_draws)) {
+		FlushDrawBatch();
+	}
 }
 
 const void* CommandProcessor::IndexAddress(uint32_t first_index) const {
@@ -1015,11 +1111,40 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 }
 
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
-	CountDraw();
 	if (args.instance_count == 0) {
 		args.instance_count = NumInstances();
 	}
-	m_renderer.GetRenderExecutor().DrawAuto(CurrentBuffer(), args);
+	const bool can_batch =
+	    !IsAsyncComputeQueue() && m_renderer.GetDrawPrepPool().WorkerCount() > 0 &&
+	    &CurrentBuffer().GetRegisters() == &m_ctx && args.indirect.address == 0 &&
+	    args.vertex_count > 0 && args.instance_count > 0 && !graphics_debug_dump_enabled();
+	if (!can_batch) {
+		FlushDrawBatch();
+		CountDraw();
+		m_renderer.GetRenderExecutor().DrawAuto(CurrentBuffer(), args);
+		return;
+	}
+	if (m_draw_batch_count > 0 && m_ctx.RtGen() != m_draw_batch_rt_gen) {
+		FlushDrawBatch();
+	}
+	if (m_draw_batch_count == 0) {
+		m_draw_batch_rt_gen = m_ctx.RtGen();
+	}
+	if (m_draw_batch_storage.size() < MAX_DRAW_BATCH) {
+		m_draw_batch_storage.resize(MAX_DRAW_BATCH);
+	}
+	auto& item     = m_draw_batch_storage[m_draw_batch_count++];
+	item.auto_args = args;
+	item.is_auto   = true;
+	item.ctx       = m_ctx;
+	item.ucfg      = m_ucfg;
+	item.sh_ctx    = m_sh_ctx;
+	item.prepared  = false;
+
+	if (m_draw_batch_count == MAX_DRAW_BATCH ||
+	    (m_flush_draws > 0 && m_draws + m_draw_batch_count >= m_flush_draws)) {
+		FlushDrawBatch();
+	}
 }
 
 void CommandProcessor::WaitFlipDone(const uint64_t* label) {
@@ -1208,6 +1333,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
+	FlushDrawBatch();
 	KYTY_TRACE_RENDERING_INSTANT("GpuFrameFlip");
 	auto& command = CurrentBuffer();
 	EXIT_NOT_IMPLEMENTED(m_renderer.GetVideoOut() == nullptr);

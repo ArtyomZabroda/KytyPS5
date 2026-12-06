@@ -164,8 +164,13 @@ uint32_t OutputOffset(const ResourcePlan& plan) {
 	return (ActiveOffset(plan) + static_cast<uint32_t>(active) + 7u) & ~7u;
 }
 
-const uint8_t* Scratch(const ResourcePlan& plan) {
-	return reinterpret_cast<const uint8_t*>(plan.srt_scratch.data());
+std::vector<uint64_t>& ThreadSrtScratch() {
+	static thread_local std::vector<uint64_t> scratch;
+	return scratch;
+}
+
+const uint8_t* Scratch(const ResourcePlan& /*plan*/) {
+	return reinterpret_cast<const uint8_t*>(ThreadSrtScratch().data());
 }
 
 thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
@@ -1461,15 +1466,20 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
              std::vector<std::pair<uint64_t, uint64_t>>* reads) {
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
 	flat.assign(plan.srt_reads.size(), 0u);
+	auto&        scratch = ThreadSrtScratch();
+	const size_t needed  = plan.srt_scratch.size();
+	if (scratch.size() < needed) {
+		scratch.resize(needed, 0u);
+	}
 	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
 	t_running_walker = plan.srt_code.get();
 	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
-	                                                     plan.srt_scratch.data(), runtime.shader_base);
+	                                                     scratch.data(), runtime.shader_base);
 	t_running_walker = nullptr;
 	if (end == nullptr) return false;
 	if (reads != nullptr) {
 		// Resizing first lets the copy vectorize; emplace_back reloads the vector's end per read.
-		const std::span captured {plan.srt_scratch.data() + plan.srt_captures / 8u, end};
+		const std::span captured {scratch.data() + plan.srt_captures / 8u, end};
 		const auto      first = reads->size();
 		reads->resize(first + captured.size());
 		std::ranges::transform(captured, reads->data() + first, [](uint64_t address) {

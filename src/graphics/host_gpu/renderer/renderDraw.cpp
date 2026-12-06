@@ -541,7 +541,10 @@ struct DrawReuseTelemetry {
 };
 
 DrawReuseTelemetry g_draw_reuse_telemetry;
-const bool         g_draw_reuse_telemetry_enabled = std::getenv("KYTY_DRAW_TELEMETRY") != nullptr;
+const bool         g_draw_reuse_telemetry_enabled = [] {
+	const char* env = std::getenv("KYTY_DRAW_TELEMETRY");
+	return env != nullptr && std::strcmp(env, "0") != 0;
+}();
 
 } // namespace
 
@@ -1367,9 +1370,11 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 }
 
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
-                                            DrawRenderState& state) {
+                                            DrawRenderState& state, bool programs_prepared) {
 	m_context.GetImageHeap().BeginDraw();
-	m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
+	if (!programs_prepared) {
+		m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
+	}
 	// Vertex programs the host cannot run are not compiled.
 	if (state.vertex_info[0].stage.module == nullptr) {
 		m_rt_cache_hit = false;
@@ -1921,7 +1926,8 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
 	return DrawEmitInfo {vertex_offset + first_vertex, instance_offset};
 }
 
-bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args) {
+bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
+                               DrawRenderState* preprepared_state) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
@@ -1965,8 +1971,12 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 
 	hw_check(buffer);
 
-	DrawRenderState state {.indirect_offsets = args.indirect.offsets,
-	                       .indirect_draw    = args.indirect.address != 0};
+	DrawRenderState  local_state;
+	DrawRenderState& state = preprepared_state != nullptr ? *preprepared_state : local_state;
+	if (preprepared_state == nullptr) {
+		state.indirect_offsets = args.indirect.offsets;
+		state.indirect_draw    = args.indirect.address != 0;
+	}
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		return true;
 	}
@@ -1996,7 +2006,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	}
 
 	const DrawCallInfo draw {true, args.index_count, args.instance_count};
-	if (!PrepareDrawRenderState(buffer, draw, state)) {
+	if (!PrepareDrawRenderState(buffer, draw, state, preprepared_state != nullptr)) {
 		ResetBindings();
 		return true;
 	}
@@ -2012,7 +2022,8 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
+bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
+                              DrawRenderState* preprepared_state) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
@@ -2054,13 +2065,17 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 
 	const DrawCallInfo draw {false, args.vertex_count, args.instance_count};
 
-	DrawRenderState state {.indirect_offsets = args.indirect.offsets,
-	                       .indirect_draw    = args.indirect.address != 0};
+	DrawRenderState  local_state;
+	DrawRenderState& state = preprepared_state != nullptr ? *preprepared_state : local_state;
+	if (preprepared_state == nullptr) {
+		state.indirect_offsets = args.indirect.offsets;
+		state.indirect_draw    = args.indirect.address != 0;
+	}
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		ResetBindings();
 		return true;
 	}
-	if (!PrepareDrawRenderState(buffer, draw, state)) {
+	if (!PrepareDrawRenderState(buffer, draw, state, preprepared_state != nullptr)) {
 		ResetBindings();
 		return true;
 	}

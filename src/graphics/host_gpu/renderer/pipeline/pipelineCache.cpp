@@ -938,6 +938,220 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	}
 }
 
+bool PipelineCache::TryPrepareGraphicsProgramsReadOnly(
+    const HW::Context& context, const HW::UserConfig& user_config, const HW::Shader& shaders,
+    DrawRenderState& state, ShaderRecompiler::IR::ResourceSnapshot& vs_resources,
+    ShaderRecompiler::IR::ResourceSnapshot& ps_resources, ReadOnlyScratch& scratch) const {
+	if (state.indirect_draw || user_config.GetPrimType() == Prospero::PrimitiveType::kPatch ||
+	    context.HasObjectPrimitiveIdOutput()) {
+		return false;
+	}
+	const auto& sh          = context.GetShaderRegisters();
+	const auto& vertex_regs = shaders.GetVs();
+	const auto& pixel_regs  = shaders.GetPs();
+	if (vertex_regs.es_regs.data_addr == 0) {
+		return false;
+	}
+	const auto write_mask        = context.GetRenderTargetMask() & sh.m_cbShaderMask;
+	uint32_t   color_output_mask = 0;
+	for (uint32_t index = 0; index < RENDER_COLOR_ATTACHMENTS_MAX; index++) {
+		const auto slot = ShaderPixelExportTarget(sh.m_cbShaderMask, index);
+		if (slot >= RENDER_COLOR_ATTACHMENTS_MAX) {
+			break;
+		}
+		if (sh.target_output_mode[index] != 0 && render_target_mask_slot(write_mask, slot) != 0) {
+			color_output_mask |= 1u << slot;
+		}
+	}
+	const auto& db = sh.db_shader_control;
+	const bool  pixel_active =
+	    pixel_regs.ps_regs.data_addr != 0 &&
+	    (color_output_mask != 0 || db.shader_kill_enable || db.shader_z_export_enable ||
+	     db.shader_mask_export_enable || db.shader_dual_export_enable ||
+	     db.shader_execute_on_noop || sh.AlphaToMask());
+	state.ps_active = pixel_active;
+
+	auto&       vs_info   = state.vertex_info[0];
+	const auto  vs_params = PrepareProgram(vertex_regs, context, user_config, vs_info);
+	if (vs_info.logical_stage == ShaderType::Mesh) {
+		return false;
+	}
+	vs_info.indirect_offsets = state.indirect_offsets;
+	vs_info.indirect_draw    = false;
+
+	auto& ps_info = state.ps_input_info;
+	ShaderParams ps_params {};
+	if (pixel_active) {
+		std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
+		    target_export_mapping {};
+		for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+			const auto& rt = context.GetRenderTarget(slot);
+			if ((color_output_mask & (1u << slot)) != 0 && rt.base.addr != 0) {
+				target_export_mapping[slot] =
+				    TextureGetRenderTargetFormat(m_graphics, rt.info.format, rt.info.channel_type,
+				                                 rt.info.channel_order)
+				        .export_mapping;
+			}
+		}
+		ps_params = PrepareProgram(pixel_regs, sh, target_export_mapping, ps_info);
+		for (uint32_t export_index = 0; export_index < 8u; export_index++) {
+			const auto slot = ShaderPixelExportTarget(ps_info.target_shader_mask, export_index);
+			if (slot >= 8u || ps_info.target_output_mode[export_index] == 0u) continue;
+			const auto& rt = context.GetRenderTarget(slot);
+			const auto target_mask = render_target_mask_slot(context.GetRenderTargetMask(), slot);
+			if (rt.base.addr == 0 || target_mask == 0u) continue;
+			if (rt.info.channel_type == Prospero::ChannelType::kUInt) {
+				ps_info.target_uint_mask |= 1u << export_index;
+			} else if (rt.info.channel_type == Prospero::ChannelType::kSInt) {
+				ps_info.target_sint_mask |= 1u << export_index;
+			}
+			const auto format = Prospero::ResolveRenderTargetFormat(rt.info.format, rt.info.channel_type);
+			if (format.buffer_format != Prospero::BufferFormat::k11_11_10UNorm) continue;
+			const auto mapping = ps_info.target_export_mapping[export_index];
+			const auto shader_mask = render_target_mask_slot(ps_info.target_shader_mask, slot);
+			const bool blend = context.GetBlendControl(slot).enable && !rt.info.blend_bypass;
+			if (blend || (mapping.ApplyMask(target_mask) & 7u) != 7u ||
+			    (mapping.ApplyMask(shader_mask) & 7u) != 7u ||
+			    ps_info.target_output_mode[export_index] != 9u) {
+				return false;
+			}
+			ps_info.target_packed_unorm_mask |= 1u << export_index;
+			ps_info.target_round_mode |= static_cast<uint8_t>(rt.info.round_mode) << export_index;
+		}
+		if (Prospero::IsRectList(user_config.GetPrimType())) {
+			ps_info.parameter_mode = ShaderPixelParameterMode::Rectangle;
+		} else if (context.GetModeControl().provoking_vtx_last) {
+			ps_info.parameter_mode = ShaderPixelParameterMode::LastVertex;
+		} else {
+			ps_info.parameter_mode = ShaderPixelParameterMode::FirstVertex;
+		}
+		const auto& blend = context.GetBlendControl(0);
+		ps_info.dual_source_blending =
+		    blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
+		    (BlendFactorIsDualSource(blend.color_srcblend) ||
+		     BlendFactorIsDualSource(blend.color_destblend) ||
+		     (blend.separate_alpha_blend && (BlendFactorIsDualSource(blend.alpha_srcblend) ||
+		                                     BlendFactorIsDualSource(blend.alpha_destblend))));
+		if (ps_info.dual_source_blending) {
+			ps_info.target_output_mode[1]    = ps_info.target_output_mode[0];
+			ps_info.target_export_mapping[1] = ps_info.target_export_mapping[0];
+			ps_info.target_uint_mask &= ~2u;
+			ps_info.target_sint_mask &= ~2u;
+		} else if (blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
+		           ps_info.target_output_mode[0] != 0 && ps_info.target_output_mode[0] != 7 &&
+		           std::all_of(std::begin(ps_info.target_output_mode) + 1,
+		                       std::end(ps_info.target_output_mode),
+		                       [](uint8_t mode) { return mode == 0; })) {
+			switch (ClassifyBlendMapping(blend, ps_info.target_export_mapping[0])) {
+				case BlendMappingSupport::SourceAlpha:
+					ps_info.alpha_blend_source = ShaderAlphaBlendSource::SourceAlpha;
+					break;
+				case BlendMappingSupport::SourceAlphaOne:
+					ps_info.alpha_blend_source = ShaderAlphaBlendSource::SourceAlphaOne;
+					break;
+				case BlendMappingSupport::SourceAlphaZero:
+					ps_info.alpha_blend_source = ShaderAlphaBlendSource::SourceAlphaZero;
+					break;
+				default: break;
+			}
+			if (ps_info.alpha_blend_source != ShaderAlphaBlendSource::None) {
+				ps_info.dual_source_blending     = true;
+				ps_info.target_output_mode[1]    = ps_info.target_output_mode[0];
+				ps_info.target_export_mapping[1] = {};
+			}
+		}
+	}
+
+	const auto& clip_control = context.GetClipControl();
+	if (clip_control.clip_disable) {
+		const auto& viewport = context.GetScreenViewport().viewports[0];
+		const auto& limits   = m_graphics.GetPhysicalDeviceProperties().limits;
+		auto&       clip     = vs_info.clip_space;
+		clip.scale[0]        = viewport.xscale;
+		clip.scale[1]        = viewport.yscale;
+		clip.offset[0]       = viewport.xoffset;
+		clip.offset[1]       = viewport.yoffset;
+		clip.half_extent[0] =
+		    static_cast<float>(std::min(limits.maxViewportDimensions[0], 16384u)) * 0.5f;
+		clip.half_extent[1] =
+		    static_cast<float>(std::min(limits.maxViewportDimensions[1], 16384u)) * 0.5f;
+		clip.enabled = true;
+	} else if (clip_control.user_clip_planes != 0) {
+		if ((vs_info.pa_cl_vs_out_cntl & 0xffffu) != 0 ||
+		    Prospero::IsRectList(user_config.GetPrimType())) {
+			return false;
+		}
+		vs_info.user_clip_planes = clip_control.user_clip_planes;
+	}
+
+	auto push_data =
+	    ShaderRecompiler::IR::PushData::GraphicsWindow(false, false, vs_info.user_clip_planes);
+
+	auto lookup_stage = [&](ShaderType stage, const ShaderParams& params, const auto& input_info,
+	                        ShaderRecompiler::IR::ResourceSnapshot& out_resources,
+	                        ShaderStageRuntime&                     out_stage) -> const ShaderModule* {
+		scratch.key.stage           = stage;
+		scratch.key.hash            = params.hash;
+		scratch.key.user_data_count = params.user_data_count;
+		BuildStageStaticKey(input_info, scratch.key.static_state);
+		const auto it = m_program_cache.find(scratch.key);
+		if (it == m_program_cache.end() || it->second.skip_dispatch ||
+		    it->second.call_source != nullptr) {
+			return nullptr;
+		}
+		const auto& cached = it->second;
+		for (const auto& mod: cached.modules) {
+			if (mod.info.info.uses_image_heap) {
+				return nullptr;
+			}
+		}
+		const auto udata = std::span(params.user_data).first(params.user_data_count);
+		ShaderRecompiler::IR::SrtRuntime runtime {
+		    .user_data                  = udata,
+		    .shader_base                = params.Base(),
+		    .read_specialization_memory = ReadShaderGuestMemory,
+		    .image_heap                 = nullptr,
+		};
+		if (!ShaderRecompiler::IR::MaterializeResources(cached.resource_plan, runtime, out_resources,
+		                                                scratch.specialization)) {
+			return nullptr;
+		}
+		for (const auto& candidate: cached.modules) {
+			const auto& layout = candidate.info.bindings;
+			if (layout.push_data_start_dword ==
+			        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) &&
+			    candidate.specialization == scratch.specialization) {
+				out_stage = {.module = &candidate, .resources = &out_resources};
+				candidate.info.bindings.AdvancePushData(push_data, candidate.info.stage);
+				return &candidate;
+			}
+		}
+		return nullptr;
+	};
+
+	if (pixel_active) {
+		const auto* ps_mod =
+		    lookup_stage(ShaderType::Pixel, ps_params, ps_info, ps_resources, ps_info.stage);
+		if (ps_mod == nullptr) {
+			return false;
+		}
+		for (const auto& output: ps_mod->info.info.outputs) {
+			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
+			    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
+				state.mrt_mask |= 1u << output.location;
+			}
+		}
+		state.mrt_mask &= color_output_mask;
+	}
+
+	const auto* vs_mod =
+	    lookup_stage(vs_info.logical_stage, vs_params, vs_info, vs_resources, vs_info.stage);
+	if (vs_mod == nullptr) {
+		return false;
+	}
+	return true;
+}
+
 const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
                                                      ShaderComputeInputInfo&      input_info) {
 	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
