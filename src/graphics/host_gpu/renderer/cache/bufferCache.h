@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
 #include <array>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <span>
@@ -100,6 +101,11 @@ public:
 	// Queue after the range's state change becomes visible, or a drain could consume it first.
 	void               QueueBdaSync(uint64_t vaddr, uint64_t size);
 	void               RunGarbageCollector();
+	// Queues downloads of GPU-written ranges of buffers the guest keeps reading back. Call
+	// right before the current command buffer is submitted.
+	void FlushAsyncDownloads();
+	// Releases the pages of finished asynchronous downloads to the guest.
+	void DrainCompletedAsyncDownloads();
 
 private:
 	friend struct BufferCacheTestAccess;
@@ -150,8 +156,34 @@ private:
 	                  uint64_t total_size);
 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
+	// A nonzero `completion_id` is reported to DrainCompletedAsyncDownloads once published.
 	template <bool async>
-	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size,
+	                                        uint64_t completion_id = 0);
+
+	static constexpr uint32_t READBACK_PROMOTE_HITS = 2;
+	struct PendingReadbackFlush {
+		BufferId id {};
+		uint64_t vaddr = 0;
+		uint64_t size  = 0;
+	};
+	// Page-aligned ranges whose GPU bytes a queued download carries to the guest.
+	struct PendingAsyncDownload {
+		uint64_t                 id   = 0;
+		uint64_t                 tick = 0;
+		std::vector<GuestRange>  ranges;
+	};
+	void TrackReadbackWrite(const Buffer& buffer, BufferId id, uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool     HasPendingAsyncRange(uint64_t vaddr, uint64_t size) const noexcept;
+	[[nodiscard]] uint64_t PendingAsyncTickForRange(uint64_t vaddr, uint64_t size) const noexcept;
+	void WaitPendingAsyncRange(uint64_t vaddr, uint64_t size);
+	void UnmarkCleanGpuPages(uint64_t begin, uint64_t end);
+
+	std::vector<PendingReadbackFlush> m_pending_readback_flushes;
+	std::deque<PendingAsyncDownload>  m_pending_async_downloads;
+	uint64_t                          m_next_async_download_id = 1;
+	std::mutex                        m_completed_async_mutex;
+	std::vector<uint64_t>             m_completed_async_ids;
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&                                   m_graphics;

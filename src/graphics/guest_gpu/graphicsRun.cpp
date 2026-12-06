@@ -24,18 +24,81 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <semaphore>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
 
 static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
+
+namespace {
+
+// Diagnostics for Thread_Gpu sleeps; enabled with KYTY_GPU_WAIT_STATS=1.
+const bool g_gpu_wait_stats_enabled = std::getenv("KYTY_GPU_WAIT_STATS") != nullptr;
+
+struct ThreadRunWaitStats {
+	std::chrono::steady_clock::time_point window_start = std::chrono::steady_clock::now();
+	uint64_t suspend_wait_for_rewind = 0, suspend_wait_reg_mem = 0, suspend_mem_semaphore = 0,
+	         suspend_set_predication = 0;
+	uint64_t wait_for_100_cnt = 0, wait_for_100_ns = 0, wait_for_100_max_ns = 0;
+	uint64_t wait_empty_cnt = 0, wait_empty_ns = 0, wait_empty_gt1ms_cnt = 0,
+	         wait_empty_gt1ms_ns = 0, wait_empty_max_ns = 0;
+	std::unordered_map<uint64_t, uint64_t> wait_reg_mem_addrs;
+};
+
+ThreadRunWaitStats g_thread_run_wait_stats;
+
+void MaybeReportThreadRunWaitStats() {
+	auto&      s   = g_thread_run_wait_stats;
+	const auto now = std::chrono::steady_clock::now();
+	if (now - s.window_start < std::chrono::seconds(5)) {
+		return;
+	}
+	const double secs = std::chrono::duration<double>(now - s.window_start).count();
+	std::fprintf(stderr,
+	             "[GpuWaitStats:ThreadRun] window=%.1fs suspend{rewind=%" PRIu64 " wait_reg_mem=%" PRIu64
+	             " mem_semaphore=%" PRIu64 " predication=%" PRIu64 "} WaitFor(100): n=%" PRIu64
+	             " total=%.2fms avg=%.1fus max=%.1fus | Wait(empty): n=%" PRIu64
+	             " total=%.2fms gt1ms_n=%" PRIu64 " gt1ms=%.2fms max=%.2fms\n",
+	             secs, s.suspend_wait_for_rewind, s.suspend_wait_reg_mem, s.suspend_mem_semaphore,
+	             s.suspend_set_predication, s.wait_for_100_cnt,
+	             static_cast<double>(s.wait_for_100_ns) / 1e6,
+	             s.wait_for_100_cnt != 0
+	                 ? static_cast<double>(s.wait_for_100_ns) / 1e3 / static_cast<double>(s.wait_for_100_cnt)
+	                 : 0.0,
+	             static_cast<double>(s.wait_for_100_max_ns) / 1e3, s.wait_empty_cnt,
+	             static_cast<double>(s.wait_empty_ns) / 1e6, s.wait_empty_gt1ms_cnt,
+	             static_cast<double>(s.wait_empty_gt1ms_ns) / 1e6,
+	             static_cast<double>(s.wait_empty_max_ns) / 1e6);
+	std::vector<std::pair<uint64_t, uint64_t>> sorted(s.wait_reg_mem_addrs.begin(),
+	                                                  s.wait_reg_mem_addrs.end());
+	std::sort(sorted.begin(), sorted.end(),
+	          [](const auto& a, const auto& b) { return a.second > b.second; });
+	for (size_t i = 0; i < sorted.size() && i < 5; ++i) {
+		std::fprintf(stderr, "  wait_reg_mem addr=0x%" PRIx64 " suspends=%" PRIu64 "\n",
+		             sorted[i].first, sorted[i].second);
+	}
+	std::fflush(stderr);
+	s = ThreadRunWaitStats {};
+}
+
+uint64_t ElapsedNs(std::chrono::steady_clock::time_point t0) {
+	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                 std::chrono::steady_clock::now() - t0)
+	                                 .count());
+}
+
+} // namespace
 
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
@@ -237,6 +300,7 @@ void CommandProcessor::BufferInit() {
 }
 
 void CommandProcessor::BufferFlush() {
+	m_renderer.GetBufferCache().FlushAsyncDownloads();
 	GetScheduler().Flush();
 	// The occlusion counters reach a guest that polls them without waiting for a later fence.
 	m_renderer.GetOcclusionQueries().Publish();
@@ -249,6 +313,7 @@ void CommandProcessor::BufferWait() {
 
 void CommandProcessor::WaitForRewind(bool valid) {
 	if (!valid) {
+		if (g_gpu_wait_stats_enabled) ++g_thread_run_wait_stats.suspend_wait_for_rewind;
 		SuspendPm4();
 	}
 }
@@ -276,6 +341,10 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	}
 
 	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
+		if (g_gpu_wait_stats_enabled) {
+			++g_thread_run_wait_stats.suspend_wait_reg_mem;
+			++g_thread_run_wait_stats.wait_reg_mem_addrs[reinterpret_cast<uintptr_t>(addr)];
+		}
 		SuspendPm4();
 	}
 }
@@ -289,6 +358,7 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 	if (signal) {
 		*counter = write ? 1u : *counter + 1u;
 	} else if (*counter == 0) {
+		if (g_gpu_wait_stats_enabled) ++g_thread_run_wait_stats.suspend_mem_semaphore;
 		SuspendPm4();
 	} else {
 		(*counter)--;
@@ -440,7 +510,22 @@ void GuestGpu::ThreadRun(void* data) {
 			while (gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping) {
 				gpu->m_processing = false;
 				gpu->m_idle.Signal();
-				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+				if (g_gpu_wait_stats_enabled) {
+					const auto t0 = std::chrono::steady_clock::now();
+					gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+					auto&      s  = g_thread_run_wait_stats;
+					const auto ns = ElapsedNs(t0);
+					++s.wait_empty_cnt;
+					s.wait_empty_ns += ns;
+					s.wait_empty_max_ns = std::max(s.wait_empty_max_ns, ns);
+					if (ns > 1000000u) {
+						++s.wait_empty_gt1ms_cnt;
+						s.wait_empty_gt1ms_ns += ns;
+					}
+					MaybeReportThreadRunWaitStats();
+				} else {
+					gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+				}
 			}
 			if (gpu->m_stopping && gpu->m_commands.empty() && gpu->m_submission_count == 0) {
 				gpu->m_processing = false;
@@ -462,7 +547,18 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 				if (selected_queue < 0) {
 					gpu->m_processing = false;
-					gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
+					if (g_gpu_wait_stats_enabled) {
+						const auto t0 = std::chrono::steady_clock::now();
+						gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
+						auto&      s  = g_thread_run_wait_stats;
+						const auto ns = ElapsedNs(t0);
+						++s.wait_for_100_cnt;
+						s.wait_for_100_ns += ns;
+						s.wait_for_100_max_ns = std::max(s.wait_for_100_max_ns, ns);
+						MaybeReportThreadRunWaitStats();
+					} else {
+						gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
+					}
 					for (auto& queue: gpu->m_queues) {
 						if (!queue.empty()) {
 							queue.front().blocked = false;
@@ -726,6 +822,7 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 				const auto end   = results[db * 2u + 1u];
 				if ((begin & end & ready_bit) == 0) {
 					if (wait_op == 0) {
+						if (g_gpu_wait_stats_enabled) ++g_thread_run_wait_stats.suspend_set_predication;
 						SuspendPm4();
 					} else {
 						m_predicate_skip = false;
@@ -755,6 +852,7 @@ void CommandProcessor::CountDraw() {
 		return;
 	}
 	if (m_draws == m_flush_draws) {
+		m_renderer.GetBufferCache().FlushAsyncDownloads();
 		GetScheduler().Flush();
 		m_draws = 0;
 	}

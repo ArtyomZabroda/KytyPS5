@@ -185,6 +185,7 @@ void RenderContext::UnmapMemoryRanges(Ranges ranges) {
 		m_host_invalidate_epoch.fetch_add(1, std::memory_order_relaxed);
 		m_unmap_epoch.fetch_add(1, std::memory_order_relaxed);
 		for (const auto& [vaddr, size]: ranges) {
+			m_buffer_cache.DrainCompletedAsyncDownloads();
 			m_buffer_cache.InvalidateMemory(vaddr, size);
 			m_texture_cache.UnmapMemory(vaddr, size);
 			m_image_heap.UnmapMemory(vaddr, size);
