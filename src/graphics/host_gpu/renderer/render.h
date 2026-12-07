@@ -377,7 +377,7 @@ private:
 		uint64_t epoch       = 0;
 		bool     span_holes  = false;
 	};
-	static constexpr uint32_t CLAMP_CACHE_BITS = 10;
+	static constexpr uint32_t CLAMP_CACHE_BITS = 12;
 
 	struct CommittedSpan {
 		uint64_t start    = 0;
@@ -385,7 +385,7 @@ private:
 		uint64_t epoch    = 0;
 		bool     hit_hole = false;
 	};
-	static constexpr uint32_t COMMITTED_SPAN_BITS = 10;
+	static constexpr uint32_t COMMITTED_SPAN_BITS = 12;
 
 	static constexpr uint32_t TEXTURE_RESOLVE_CACHE_SETS = 2048;
 	static constexpr uint32_t TEXTURE_RESOLVE_CACHE_WAYS = 2;

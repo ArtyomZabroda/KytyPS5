@@ -1040,7 +1040,7 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 	pool.PublishPipelineItem(m_pipe_produce_idx);
 
 	const size_t queued = static_cast<size_t>(m_pipe_produce_idx - m_pipe_consume_idx);
-	if (queued >= 4 &&
+	if (queued >= 6 &&
 	    m_draw_batch_ring[static_cast<size_t>(m_pipe_consume_idx & (MAX_DRAW_BATCH - 1))]
 	        .ready.load(std::memory_order_acquire)) {
 		ConsumeOnePreparedDraw(CurrentBuffer(), m_renderer.GetRenderExecutor());
@@ -1235,7 +1235,7 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 	pool.PublishPipelineItem(m_pipe_produce_idx);
 
 	const size_t queued = static_cast<size_t>(m_pipe_produce_idx - m_pipe_consume_idx);
-	if (queued >= 4 &&
+	if (queued >= 6 &&
 	    m_draw_batch_ring[static_cast<size_t>(m_pipe_consume_idx & (MAX_DRAW_BATCH - 1))]
 	        .ready.load(std::memory_order_acquire)) {
 		ConsumeOnePreparedDraw(CurrentBuffer(), m_renderer.GetRenderExecutor());

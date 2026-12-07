@@ -1058,7 +1058,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	// Draw/dispatch bindings always clean and re-protect CPU-dirty pages: leaving them sticky here
 	// would re-upload them on every EndDrawWindow() boundary. Sticky pages are restricted to
 	// SynchronizeBda(), which runs at submission/BDA boundaries.
-	const MemoryTracker::UploadScope upload_scope(!is_written && m_scheduler.HostCopies() != nullptr &&
+	const MemoryTracker::UploadScope upload_scope(m_scheduler.HostCopies() != nullptr &&
 	                                              m_staging_buffer.IsCoherent() &&
 	                                              GuestGpu::IsGpuThread());
 	(void)m_memory_tracker.ForEachUploadRange(

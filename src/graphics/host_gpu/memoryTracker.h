@@ -154,7 +154,8 @@ public:
 	                        UploadFunc&& upload_func, uint32_t sticky_tick = 0) {
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
-		const bool defer       = !is_written && s_upload_scope_depth > 0;
+		const bool defer_read  = !is_written && s_upload_scope_depth > 0;
+		const bool fast_write  = is_written && s_upload_scope_depth > 0;
 		bool       kept_sticky = false;
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			if (!is_written && !manager->IsModified<DirtySource::Cpu>(offset, bytes)) {
@@ -162,7 +163,7 @@ public:
 			}
 			manager->LockShards(offset, bytes);
 			std::vector<PageManager::DeferredRange> local_ranges;
-			if (defer) {
+			if (defer_read || fast_write) {
 				PageManager::SetDeferredWriteProtectSink(&local_ranges);
 			}
 			if (!is_written && sticky_tick != 0) {
@@ -171,20 +172,27 @@ public:
 			} else {
 				manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
 			}
-			if (defer) {
+			if (defer_read || fast_write) {
 				PageManager::SetDeferredWriteProtectSink(nullptr);
+			}
+			if (defer_read) {
 				for (const auto& r: local_ranges) {
 					manager->BeginDeferredProtection();
 					s_deferred_protects.push_back({manager, r.address, r.size});
 				}
 			}
-			if (!is_written) {
+			if (fast_write) {
+				// Transition directly to GPU-dirty (single PROT_NONE mprotect, skipping the
+				// intermediate PROT_READ mprotect) and release shard locks before upload_func().
+				manager->ChangeState<DirtySource::Gpu, true>(offset, bytes);
+				manager->UnlockShards(offset, bytes);
+			} else if (!is_written) {
 				manager->UnlockShards(offset, bytes);
 			}
 		});
 		upload_func();
 		ApplyDeferredProtections();
-		if (is_written) {
+		if (is_written && !fast_write) {
 			Iterate<false>(vaddr, size,
 			               [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 				               manager->ChangeState<DirtySource::Gpu, true>(offset, bytes);

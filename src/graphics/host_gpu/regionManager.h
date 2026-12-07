@@ -51,6 +51,15 @@ public:
 					asm volatile("yield");
 #endif
 				} else {
+					for (int i = 0; i < 32; ++i) {
+#if defined(__x86_64__) || defined(_M_X64)
+						_mm_pause();
+#elif defined(_M_ARM64)
+						__yield();
+#elif defined(__aarch64__)
+						asm volatile("yield");
+#endif
+					}
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 					SwitchToThread();
 #else
@@ -68,7 +77,7 @@ public:
 	}
 
 private:
-	static constexpr uint32_t SPINS_BEFORE_YIELD = 256;
+	static constexpr uint32_t SPINS_BEFORE_YIELD = 512;
 	static uint32_t CurrentThread() noexcept {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		return GetCurrentThreadId();
