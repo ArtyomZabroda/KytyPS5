@@ -62,6 +62,7 @@ public:
 	}
 	void                   InvalidateReadOnlySyncCache() noexcept { m_sync_epoch++; }
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
+	[[nodiscard]] uint64_t BufferSetEpoch() const noexcept { return m_buffer_set_epoch; }
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,

@@ -1689,37 +1689,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	std::array<PreparedBindings*, 4> descriptor_stages {};
 	uint32_t                         stage_count = 0;
 	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
-		bindings.vertex[i].skip_buffer_rebind = false;
-		PrepareBindings(state.vertex_info[i].stage, bindings.vertex[i]);
+		PrepareGraphicsStageBindings(state.vertex_info[i].stage, bindings.vertex[i]);
 		descriptor_stages[stage_count++] = &bindings.vertex[i];
 	}
 	if (state.ps_active) {
-		const auto resolve_epoch = m_context.GetResolveCache().Epoch();
-		const bool ps_bindings_reused =
-		    state.ps_unchanged && !m_lod_stats &&
-		    m_last_ps_bindings_epoch == resolve_epoch &&
-		    m_last_ps_bindings_module == state.ps_input_info.stage.module;
-		if (ps_bindings_reused) {
-			bindings.pixel.runtime = &state.ps_input_info.stage;
-			for (const auto& img: bindings.pixel.images) {
-				BindImage(img.image_id, img.desc.type == TextureCache::BindingType::Storage);
-			}
-			auto&      stream      = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
-			const auto draw_window = m_context.GetBufferCache().DrawWindow();
-			const auto tick        = m_context.GetCommandScheduler().CurrentTick();
-			const auto unmap_epoch = m_context.UnmapEpoch();
-			bindings.pixel.skip_buffer_rebind =
-			    bindings.pixel.cached_buffers_readonly &&
-			    bindings.pixel.cached_buffers_window == draw_window &&
-			    bindings.pixel.cached_buffers_tick == tick &&
-			    bindings.pixel.cached_buffers_unmap_epoch == unmap_epoch &&
-			    stream.Position() - bindings.pixel.cached_buffers_stream_pos <= stream.Size() / 8;
-		} else {
-			bindings.pixel.skip_buffer_rebind = false;
-			PrepareBindings(state.ps_input_info.stage, bindings.pixel);
-			m_last_ps_bindings_epoch  = resolve_epoch;
-			m_last_ps_bindings_module = state.ps_input_info.stage.module;
-		}
+		PrepareGraphicsStageBindings(state.ps_input_info.stage, bindings.pixel);
 		descriptor_stages[stage_count++] = &bindings.pixel;
 	} else {
 		bindings.pixel.skip_buffer_rebind = false;

@@ -64,14 +64,21 @@ struct PreparedBindings {
 	vk::DescriptorBufferInfo              shader_data_buffer;
 	vk::DescriptorBufferInfo              shared_memory;
 	std::vector<uint32_t>                 shader_data;
-	uint64_t                              cached_buffers_window      = 0;
-	uint64_t                              cached_buffers_tick        = 0;
-	uint64_t                              cached_buffers_unmap_epoch = 0;
-	uint64_t                              cached_buffers_stream_pos  = 0;
-	bool                                  cached_buffers_readonly    = false;
-	bool                                  skip_buffer_rebind         = false;
-	CachedStreamUpload                    cached_srt_upload;
-	CachedStreamUpload                    cached_shader_data_upload;
+	uint64_t                                           cached_buffers_window      = 0;
+	uint64_t                                           cached_buffers_tick        = 0;
+	uint64_t                                           cached_buffers_unmap_epoch = 0;
+	uint64_t                                           cached_buffers_stream_pos  = 0;
+	bool                                               cached_buffers_readonly    = false;
+	bool                                               skip_buffer_rebind         = false;
+	uint64_t                                           cached_stage_module_id     = 0;
+	uint64_t                                           cached_stage_resolve_epoch = 0;
+	uint64_t                                           cached_stage_buffer_epoch  = 0;
+	std::vector<ShaderRecompiler::IR::DescriptorValue> cached_buffers_desc;
+	std::vector<ShaderRecompiler::IR::DescriptorValue> cached_samplers_desc;
+	std::vector<uint32_t>                              cached_flattened_srt;
+	std::vector<uint32_t>                              cached_user_data;
+	CachedStreamUpload                                 cached_srt_upload;
+	CachedStreamUpload                                 cached_shader_data_upload;
 };
 
 [[nodiscard]] vk::DescriptorType

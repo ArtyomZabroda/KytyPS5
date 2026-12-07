@@ -876,6 +876,176 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	}
 }
 
+void RenderExecutor::PrepareGraphicsStageBindings(const ShaderStageRuntime& runtime,
+                                                  PreparedBindings&         prepared) {
+	KYTY_PROFILER_FUNCTION();
+	EXIT_IF(!runtime);
+	const auto& program       = runtime.module->info;
+	const auto& snapshot      = *runtime.resources;
+	auto&       resolve_cache = m_context.GetResolveCache();
+	const auto  resolve_epoch = resolve_cache.Epoch();
+	const bool  same_module   = (prepared.cached_stage_module_id == runtime.module->id);
+
+	auto&      stream      = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+	const auto draw_window = m_context.GetBufferCache().DrawWindow();
+	const auto tick        = m_context.GetCommandScheduler().CurrentTick();
+	const auto unmap_epoch = m_context.UnmapEpoch();
+	const auto buf_epoch   = m_context.GetBufferCache().BufferSetEpoch();
+	const bool reuse_buffers =
+	    same_module && prepared.cached_buffers_readonly &&
+	    prepared.cached_buffers_window == draw_window &&
+	    prepared.cached_buffers_tick == tick &&
+	    prepared.cached_buffers_unmap_epoch == unmap_epoch &&
+	    prepared.cached_stage_buffer_epoch == buf_epoch &&
+	    stream.Position() - prepared.cached_buffers_stream_pos <= stream.Size() / 8 &&
+	    prepared.cached_buffers_desc == snapshot.buffers &&
+	    prepared.cached_flattened_srt == snapshot.flattened_srt &&
+	    prepared.cached_user_data == snapshot.user_data;
+
+	bool reuse_images = !m_lod_stats && same_module &&
+	                    prepared.cached_stage_resolve_epoch == resolve_epoch &&
+	                    prepared.images.size() == program.info.images.size() &&
+	                    prepared.image_sources.size() == program.info.images.size();
+	if (reuse_images) {
+		for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+			if (program.info.images[i].heap) continue;
+			const auto& src = prepared.image_sources[i];
+			const auto& img = prepared.images[i];
+			if (src.module != runtime.module->id || src.value != snapshot.images[i] ||
+			    (img.image_id && !resolve_cache.Reuse(img.image_id, img.desc.stamp))) {
+				reuse_images = false;
+				break;
+			}
+		}
+	}
+
+	const bool reuse_samplers = same_module &&
+	                            prepared.samplers.size() == program.info.samplers.size() &&
+	                            prepared.cached_samplers_desc == snapshot.samplers;
+
+	prepared.runtime            = &runtime;
+	prepared.skip_buffer_rebind = reuse_buffers;
+
+	if (reuse_images) {
+		for (const auto& img: prepared.images) {
+			BindImage(img.image_id, img.desc.type == TextureCache::BindingType::Storage);
+		}
+	} else {
+		prepared.images.resize(program.info.images.size());
+		prepared.image_sources.resize(program.info.images.size());
+		for (uint32_t i = 0; i < program.info.images.size(); i++) {
+			auto& image = prepared.images[i];
+			if (program.info.images[i].heap) {
+				image = {};
+				continue;
+			}
+			auto&       source = prepared.image_sources[i];
+			const auto& value  = snapshot.images[i];
+			if (m_lod_stats || source.module != runtime.module->id || source.value != value ||
+			    !resolve_cache.Reuse(image.image_id, image.desc.stamp)) {
+				bool hit = false;
+				if (!m_lod_stats && value.dword_count <= 8u) {
+					const auto&    resource  = program.info.images[i];
+					const uint64_t flags     = PackImageResourceResolveFlags(resource);
+					const uint32_t mip_count = resource.mip_count;
+					const uint32_t set_idx   = TextureResolveSetIndex(flags, mip_count, value);
+					auto&          set       = m_texture_resolve_cache[set_idx];
+					const size_t   cmp_bytes =
+					    static_cast<size_t>(value.dword_count) * sizeof(uint32_t);
+					for (uint32_t way = 0; way < TEXTURE_RESOLVE_CACHE_WAYS; ++way) {
+						const auto& entry = set.ways[way];
+						if (entry.image_id && entry.resource_flags == flags &&
+						    entry.mip_count == mip_count &&
+						    entry.dword_count == value.dword_count &&
+						    std::memcmp(entry.dwords.data(), value.dwords.data(), cmp_bytes) ==
+						        0 &&
+						    resolve_cache.Reuse(entry.image_id, entry.desc.stamp)) {
+							source                   = {value, runtime.module->id};
+							image.image_id           = entry.image_id;
+							image.image_view         = entry.image_view;
+							image.desc               = entry.desc;
+							image.layout             = entry.layout;
+							image.mip_views.clear();
+							image.view_resolve_epoch = entry.view_resolve_epoch;
+							image.view_tex_inv_epoch = entry.view_tex_inv_epoch;
+							image.view_draw_window   = entry.view_draw_window;
+							image.resolve_cache_slot =
+							    static_cast<uint16_t>((set_idx << 1u) | way);
+							hit = true;
+							break;
+						}
+					}
+					if (!hit) {
+						source       = {value, runtime.module->id};
+						auto binding = ResolveTexture(resource, value);
+						binding.mip_views.swap(image.mip_views);
+						binding.mip_views.clear();
+						image                    = std::move(binding);
+						image.resolve_cache_slot = UINT16_MAX;
+						if (image.image_id && image.desc.stamp.epoch != 0) {
+							const uint32_t way       = set.next_way;
+							set.next_way             = static_cast<uint8_t>(way ^ 1u);
+							auto& entry              = set.ways[way];
+							entry.resource_flags     = flags;
+							entry.mip_count          = mip_count;
+							entry.dword_count        = static_cast<uint8_t>(value.dword_count);
+							entry.dwords             = value.dwords;
+							entry.image_id           = image.image_id;
+							entry.image_view         = nullptr;
+							entry.desc               = image.desc;
+							entry.layout             = image.layout;
+							entry.view_resolve_epoch = 0;
+							entry.view_tex_inv_epoch = 0;
+							entry.view_draw_window   = 0;
+							image.resolve_cache_slot =
+							    static_cast<uint16_t>((set_idx << 1u) | way);
+						}
+					}
+				} else {
+					source       = {value, runtime.module->id};
+					auto binding = ResolveTexture(program.info.images[i], value);
+					binding.mip_views.swap(image.mip_views);
+					binding.mip_views.clear();
+					image                    = std::move(binding);
+					image.resolve_cache_slot = UINT16_MAX;
+				}
+			}
+			BindImage(image.image_id, image.desc.type == TextureCache::BindingType::Storage);
+		}
+	}
+
+	if (!reuse_samplers) {
+		prepared.samplers.clear();
+		prepared.samplers.reserve(program.info.samplers.size());
+		for (uint32_t i = 0; i < program.info.samplers.size(); i++) {
+			prepared.samplers.push_back(NativeSampler(
+			    m_context, program, i,
+			    snapshot.samplers[program.info.samplers[i].snapshot_index]));
+		}
+		prepared.cached_samplers_desc = snapshot.samplers;
+	}
+
+	if (!reuse_buffers) {
+		prepared.gds = {
+		    program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::Gds)] != 0
+		        ? m_context.GetBufferCache().GetGdsBuffer()->Handle()
+		        : nullptr,
+		    0, VK_WHOLE_SIZE};
+		prepared.flattened_srt      = {};
+		prepared.shader_data_buffer = {};
+		prepared.shared_memory      = {};
+		prepared.shader_data.clear();
+		prepared.shader_data.reserve(program.bindings.ShaderDataDwords());
+		for (const auto reg: program.info.user_data_registers) {
+			prepared.shader_data.push_back(snapshot.user_data[reg - program.user_data_base]);
+		}
+		prepared.shader_data.resize(program.bindings.ShaderDataDwords());
+	}
+
+	prepared.cached_stage_module_id     = runtime.module->id;
+	prepared.cached_stage_resolve_epoch = resolve_epoch;
+}
+
 uint64_t RenderExecutor::ClampRangeCached(uint64_t addr, uint64_t req_size, bool span_holes) {
 	const auto range_epoch = Libs::LibKernel::Memory::VirtualRangeEpoch();
 	if (!span_holes) {
@@ -1048,6 +1218,12 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	prepared.cached_buffers_tick        = m_context.GetCommandScheduler().CurrentTick();
 	prepared.cached_buffers_unmap_epoch = m_context.UnmapEpoch();
 	prepared.cached_buffers_stream_pos  = stream.Position();
+	if (!any_written) {
+		prepared.cached_stage_buffer_epoch = m_context.GetBufferCache().BufferSetEpoch();
+		prepared.cached_buffers_desc       = snapshot.buffers;
+		prepared.cached_flattened_srt      = snapshot.flattened_srt;
+		prepared.cached_user_data          = snapshot.user_data;
+	}
 }
 
 void RenderExecutor::RebindImages(PreparedBindings& prepared) {
