@@ -5,8 +5,10 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <utility>
 
@@ -182,7 +184,11 @@ public:
 			}
 			UpdateProtection<!enable, false>(changed);
 		} else {
-			if constexpr (!enable) {
+			if constexpr (enable) {
+				m_gpu_ever_written.SetRange(start, end);
+				m_sticky_cpu.UnsetRange(start, end);
+				ClearHotStreaks(start, end);
+			} else {
 				const auto first_shard = start / TRACKER_SHARD_PAGES;
 				const auto last_shard  = (end - 1) / TRACKER_SHARD_PAGES + 1;
 				for (size_t s = first_shard; s < last_shard; ++s) {
@@ -205,6 +211,7 @@ public:
 		if constexpr (clear) {
 			bits.UnsetRange(start, end);
 			if constexpr (source == DirtySource::Cpu) {
+				m_sticky_cpu.UnsetRange(start, end);
 				UpdateProtection<true, false>(mask);
 			} else {
 				const auto first_shard = start / TRACKER_SHARD_PAGES;
@@ -221,12 +228,143 @@ public:
 		}
 	}
 
+	// Records a genuine guest write fault on the page containing `offset` (caller holds shard lock).
+	void NoteGuestWriteFault(uint64_t offset, uint32_t tick) {
+		const size_t page = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
+		if (m_gpu_ever_written.Get(page)) {
+			return;
+		}
+		const size_t s     = page / TRACKER_SHARD_PAGES;
+		const size_t local = page % TRACKER_SHARD_PAGES;
+		auto&        hot   = m_shards[s].hot;
+		if (!hot) {
+			hot = std::make_unique<HotShardState>();
+		}
+		const uint32_t last_clean = hot->last_clean_tick[local];
+		if (last_clean != 0 && tick >= last_clean &&
+		    (tick - last_clean) <= STICKY_FAULT_WINDOW_TICKS) {
+			if (hot->fault_streak[local] < STICKY_PROMOTE_STREAK) {
+				++hot->fault_streak[local];
+			}
+		} else {
+			hot->fault_streak[local] = 1;
+		}
+	}
+
+	// Consumes CPU-dirty ranges while keeping hot, never-GPU-written pages CPU-dirty (unprotected)
+	// so repeated per-frame guest writes avoid mprotect/TLB-shootdown/SIGSEGV churn. Every
+	// STICKY_PROBE_PERIOD ticks a sticky page is cleaned and re-protected once to probe activity.
+	// Caller holds shard locks for [offset, offset + size).
+	template <typename Func>
+	bool ForEachCpuDirtyRangeKeepingSticky(uint64_t offset, uint64_t size, uint32_t tick,
+	                                       Func&& func) {
+		const auto [start, end] = GetPageRange(offset, size);
+		if (!m_cpu_dirty.Any(start, end)) {
+			return false;
+		}
+		RegionBits mask(m_cpu_dirty, start, end);
+		RegionBits to_protect;
+		bool       kept_any = false;
+		for (const auto [first, last]: mask) {
+			for (size_t p = first; p < last; ++p) {
+				const size_t s     = p / TRACKER_SHARD_PAGES;
+				const size_t local = p % TRACKER_SHARD_PAGES;
+				auto*        hot   = m_shards[s].hot.get();
+				bool         keep  = false;
+				if (!m_gpu_ever_written.Get(p) && !m_gpu_dirty.Get(p) && hot != nullptr) {
+					if (m_sticky_cpu.Get(p)) {
+						if (hot->last_sticky_tick[local] != tick) {
+							hot->last_sticky_tick[local] = tick;
+							if (hot->probe_countdown[local] > 0) {
+								--hot->probe_countdown[local];
+							}
+						}
+						keep = hot->probe_countdown[local] > 0;
+					} else if (hot->fault_streak[local] >= STICKY_PROMOTE_STREAK) {
+						m_sticky_cpu.Set(p);
+						hot->probe_countdown[local]  = STICKY_PROBE_PERIOD;
+						hot->last_sticky_tick[local] = tick;
+						keep                         = true;
+					}
+				}
+				if (keep) {
+					kept_any = true;
+				} else {
+					m_cpu_dirty.Unset(p);
+					m_sticky_cpu.Unset(p);
+					to_protect.Set(p);
+					if (hot != nullptr) {
+						hot->last_clean_tick[local] = tick;
+					}
+				}
+			}
+			func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
+		}
+		UpdateProtection<true, false>(to_protect);
+		return kept_any;
+	}
+
+	// Resets sticky and GPU-ever-written history for recycled/unmapped guest ranges (caller holds
+	// shard locks).
+	void ResetStickyState(uint64_t offset, uint64_t size) noexcept {
+		const auto [start, end] = GetPageRange(offset, size);
+		m_gpu_ever_written.UnsetRange(start, end);
+		m_sticky_cpu.UnsetRange(start, end);
+		const size_t first_shard = start / TRACKER_SHARD_PAGES;
+		const size_t last_shard  = (end - 1) / TRACKER_SHARD_PAGES + 1;
+		for (size_t s = first_shard; s < last_shard; ++s) {
+			auto* hot = m_shards[s].hot.get();
+			if (hot == nullptr) {
+				continue;
+			}
+			const size_t shard_base = s * TRACKER_SHARD_PAGES;
+			const size_t lo         = std::max(start, shard_base) - shard_base;
+			const size_t hi         = std::min(end, shard_base + TRACKER_SHARD_PAGES) - shard_base;
+			for (size_t local = lo; local < hi; ++local) {
+				hot->last_clean_tick[local]  = 0;
+				hot->last_sticky_tick[local] = 0;
+				hot->fault_streak[local]     = 0;
+				hot->probe_countdown[local]  = 0;
+			}
+		}
+	}
+
 private:
-	struct alignas(64) Shard {
-		TrackingSpinLock      lock;
-		std::atomic<uint64_t> cpu_dirty_epoch {1};
-		std::atomic<uint64_t> gpu_clean_epoch {1};
+	static constexpr uint32_t STICKY_FAULT_WINDOW_TICKS = 4;
+	static constexpr uint8_t  STICKY_PROMOTE_STREAK     = 3;
+	static constexpr uint8_t  STICKY_PROBE_PERIOD       = 12;
+
+	struct HotShardState {
+		std::array<uint32_t, TRACKER_SHARD_PAGES> last_clean_tick {};
+		std::array<uint32_t, TRACKER_SHARD_PAGES> last_sticky_tick {};
+		std::array<uint8_t, TRACKER_SHARD_PAGES>  fault_streak {};
+		std::array<uint8_t, TRACKER_SHARD_PAGES>  probe_countdown {};
 	};
+
+	struct alignas(64) Shard {
+		TrackingSpinLock               lock;
+		std::atomic<uint64_t>          cpu_dirty_epoch {1};
+		std::atomic<uint64_t>          gpu_clean_epoch {1};
+		std::unique_ptr<HotShardState> hot;
+	};
+
+	void ClearHotStreaks(size_t start, size_t end) noexcept {
+		const size_t first_shard = start / TRACKER_SHARD_PAGES;
+		const size_t last_shard  = (end - 1) / TRACKER_SHARD_PAGES + 1;
+		for (size_t s = first_shard; s < last_shard; ++s) {
+			auto* hot = m_shards[s].hot.get();
+			if (hot == nullptr) {
+				continue;
+			}
+			const size_t shard_base = s * TRACKER_SHARD_PAGES;
+			const size_t lo         = std::max(start, shard_base) - shard_base;
+			const size_t hi         = std::min(end, shard_base + TRACKER_SHARD_PAGES) - shard_base;
+			for (size_t local = lo; local < hi; ++local) {
+				hot->fault_streak[local]    = 0;
+				hot->probe_countdown[local] = 0;
+			}
+		}
+	}
 
 	// CPU-dirty pages are not write-watched; GPU-dirty pages are read-watched.
 	template <bool track, bool is_read>
@@ -268,6 +406,8 @@ private:
 	uint64_t                               m_cpu_addr = 0;
 	RegionBits                             m_cpu_dirty;
 	RegionBits                             m_gpu_dirty;
+	RegionBits                             m_gpu_ever_written;
+	RegionBits                             m_sticky_cpu;
 	std::array<Shard, TRACKER_REGION_SHARDS> m_shards {};
 	std::atomic<uint64_t>                  m_region_cpu_dirty_epoch {1};
 	inline static std::atomic<uint64_t>    s_cpu_dirty_epoch {1};

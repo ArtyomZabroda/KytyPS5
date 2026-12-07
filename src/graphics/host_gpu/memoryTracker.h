@@ -48,8 +48,11 @@ public:
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
 	// Removes protection from a range and flushes GPU-owned data when required.
+	// When `fault_tick != 0`, records the access as a genuine guest write fault for sticky-dirty
+	// tracking under the same shard lock.
 	template <typename Flush>
-	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
+	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush,
+	                      uint32_t fault_tick = 0) noexcept {
 		static_assert(std::is_invocable_v<Flush&>);
 		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			const bool should_flush = [&] {
@@ -60,12 +63,22 @@ public:
 				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
 					return true;
 				}
+				if (fault_tick != 0) {
+					manager->NoteGuestWriteFault(offset, fault_tick);
+				}
 				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
 				return false;
 			}();
 			if (should_flush) {
 				on_flush();
 			}
+		});
+	}
+
+	void ResetStickyState(uint64_t vaddr, uint64_t size) {
+		Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			RegionManager::ShardLockGuard lock(*manager, offset, bytes);
+			manager->ResetStickyState(offset, bytes);
 		});
 	}
 #if KYTY_BUILD == KYTY_BUILD_DEBUG
@@ -90,17 +103,25 @@ public:
 		});
 	}
 
+	// When `!is_written && sticky_tick != 0`, hot never-GPU-written pages remain CPU-dirty
+	// (unprotected) across uploads; returns whether any page in the range was kept sticky.
 	template <typename RangeFunc, typename UploadFunc>
-	void ForEachUploadRange(uint64_t vaddr, uint64_t size, bool is_written, RangeFunc&& range_func,
-	                        UploadFunc&& upload_func) {
+	bool ForEachUploadRange(uint64_t vaddr, uint64_t size, bool is_written, RangeFunc&& range_func,
+	                        UploadFunc&& upload_func, uint32_t sticky_tick = 0) {
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
+		bool kept_sticky = false;
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			if (!is_written && !manager->IsModified<DirtySource::Cpu>(offset, bytes)) {
 				return;
 			}
 			manager->LockShards(offset, bytes);
-			manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
+			if (!is_written && sticky_tick != 0) {
+				kept_sticky |= manager->ForEachCpuDirtyRangeKeepingSticky(offset, bytes, sticky_tick,
+				                                                          range_func);
+			} else {
+				manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
+			}
 			if (!is_written) {
 				manager->UnlockShards(offset, bytes);
 			}
@@ -113,6 +134,7 @@ public:
 				               manager->UnlockShards(offset, bytes);
 			               });
 		}
+		return kept_sticky;
 	}
 
 private:

@@ -684,9 +684,17 @@ static vk::Sampler NativeSampler(RenderContext&                       context,
 static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
                                              std::span<const uint32_t> data) {
 	EXIT_IF(data.empty());
-	auto&      buffer = context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
-	const auto offset = buffer.Copy(data.data(), data.size_bytes(), 256);
-	return {buffer.Handle(), offset, data.size_bytes()};
+	auto&      buffer      = context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+	auto*      host_copies = context.GetCommandScheduler().HostCopies();
+	const auto bytes       = data.size_bytes();
+	if (host_copies != nullptr && buffer.IsCoherent() && GuestGpu::IsGpuThread()) {
+		auto [mapped, offset] = buffer.Map(bytes, 256, true);
+		host_copies->CopyInline(mapped, data.data(), bytes);
+		buffer.Commit();
+		return {buffer.Handle(), offset, bytes};
+	}
+	const auto offset = buffer.Copy(data.data(), bytes, 256);
+	return {buffer.Handle(), offset, bytes};
 }
 
 static vk::DescriptorBufferInfo NativeUploadCached(RenderContext&            context,

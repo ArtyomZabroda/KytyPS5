@@ -146,6 +146,27 @@ public:
 		return true;
 	}
 
+	// Returns a direct pointer into the persistent writable backing alias when [vaddr, vaddr+size)
+	// is backed by a single contiguous backing run, or nullptr otherwise. Lock-free.
+	[[nodiscard]] const void* FindBackingPointer(uint64_t vaddr, uint64_t size) const {
+		if (size == 0 || UINT64_MAX - vaddr < size) {
+			return nullptr;
+		}
+		const auto first_page = vaddr >> PageBits;
+		const auto last_page  = (vaddr + size - 1u) >> PageBits;
+		const auto first      = LoadPage(first_page);
+		if (first == 0) {
+			return nullptr;
+		}
+		auto expected = first + 1u;
+		for (auto page = first_page + 1u; page <= last_page; ++page, ++expected) {
+			if (LoadPage(page) != expected) {
+				return nullptr;
+			}
+		}
+		return m_backing_base + (uint64_t {first - 1u} << PageBits) + (vaddr & PageMask);
+	}
+
 	// Needs no lock either, as the alias stays mapped. A read racing an unmap copies the backing's
 	// current bytes, or zeros for a page unmapped between the check and the copy.
 	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) const {
@@ -548,6 +569,10 @@ public:
 
 	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) const {
 		return m_backing->IsBacked(vaddr, size);
+	}
+
+	[[nodiscard]] const void* FindBackingPointer(uint64_t vaddr, uint64_t size) const {
+		return m_backing->FindBackingPointer(vaddr, size);
 	}
 
 	template <bool copy_private>

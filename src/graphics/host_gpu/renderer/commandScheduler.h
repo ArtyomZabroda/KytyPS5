@@ -5,6 +5,7 @@
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/dynamicState.h"
+#include "graphics/host_gpu/renderer/hostCopyQueue.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
@@ -51,6 +52,12 @@ public:
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
 	[[nodiscard]] bool IsAsyncRecording() const noexcept { return m_async_record; }
+	[[nodiscard]] HostCopyQueue* HostCopies() noexcept { return m_host_copies.get(); }
+	void               DrainHostCopies() {
+		if (m_host_copies) {
+			m_host_copies->Drain();
+		}
+	}
 	void               DrainRecordThread();
 	void               FlushRecordChunkIfLarge();
 	void                           CheckActive() const;
@@ -188,6 +195,7 @@ private:
 	bool                                      m_record_sleeping = false;
 	uint32_t                                  m_record_waiters  = 0;
 	std::atomic<uint64_t>                     m_submitted_tick {0};
+	std::unique_ptr<HostCopyQueue>            m_host_copies;
 	std::jthread                              m_record_thread;
 
 	friend class CommandBuffer;

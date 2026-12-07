@@ -1292,6 +1292,97 @@ void TestFaultOnProtectedStack() {
 }
 #endif
 
+void TestStickyCpuDirtyInvariants() {
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(2);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+
+  // Initial cold upload at tick 1 cleans and protects both pages.
+  bool kept = tracker.ForEachUploadRange(
+      address, page_size * 2, false, [](uint64_t, uint64_t) noexcept {},
+      []() noexcept {}, 1);
+  Check(!kept && !tracker.IsRegionCpuModified(address, page_size * 2) &&
+            Protection(memory) == PAGE_READONLY,
+        "sticky: cold upload did not clean and protect");
+
+  // 3 consecutive guest write faults on page 0 within the window promote it to sticky.
+  for (uint32_t tick = 2; tick <= 4; ++tick) {
+    tracker.InvalidateRegion(
+        address, 1, [] { Check(false, "sticky: unexpected GPU flush"); }, tick);
+    ResetProtectionLog();
+    uint32_t uploads = 0;
+    kept = tracker.ForEachUploadRange(
+        address, page_size, false,
+        [&](uint64_t, uint64_t) noexcept { uploads++; }, []() noexcept {}, tick);
+    Check(uploads == 1, "sticky: upload did not run after fault");
+    if (tick < 4) {
+      Check(!kept && g_protection_calls == 1 &&
+                !tracker.IsRegionCpuModified(address, page_size) &&
+                Protection(memory) == PAGE_READONLY,
+            "sticky: promoted too early");
+    } else {
+      Check(kept && g_protection_calls == 0 &&
+                tracker.IsRegionCpuModified(address, page_size) &&
+                IsWritable(memory),
+            "sticky: did not promote on 3rd consecutive fault");
+    }
+  }
+
+  // Subsequent ticks upload without any protection calls until the periodic probe (12 ticks).
+  for (uint32_t tick = 5; tick <= 15; ++tick) {
+    ResetProtectionLog();
+    uint32_t uploads = 0;
+    kept = tracker.ForEachUploadRange(
+        address, page_size, false,
+        [&](uint64_t, uint64_t) noexcept { uploads++; }, []() noexcept {}, tick);
+    Check(kept && uploads == 1 && g_protection_calls == 0 &&
+              tracker.IsRegionCpuModified(address, page_size) &&
+              IsWritable(memory),
+          "sticky: hot page did not stay unprotected across ticks");
+  }
+
+  // On tick 16 (probe countdown reaches 0), page is cleaned and re-protected once.
+  ResetProtectionLog();
+  uint32_t probe_uploads = 0;
+  kept = tracker.ForEachUploadRange(
+      address, page_size, false,
+      [&](uint64_t, uint64_t) noexcept { probe_uploads++; }, []() noexcept {}, 16);
+  Check(!kept && probe_uploads == 1 && g_protection_calls == 1 &&
+            !tracker.IsRegionCpuModified(address, page_size) &&
+            Protection(memory) == PAGE_READONLY,
+        "sticky: periodic probe did not clean and re-protect");
+
+  // Invariant 1: GPU write permanently disqualifies page from sticky until ResetStickyState.
+  MarkGpuModified(tracker, address, page_size);
+  tracker.UnmarkRegionAsGpuModified(address, page_size);
+  for (uint32_t tick = 20; tick <= 24; ++tick) {
+    tracker.InvalidateRegion(
+        address, 1, [] { Check(false, "sticky: unexpected flush after unmark"); }, tick);
+    kept = tracker.ForEachUploadRange(
+        address, page_size, false, [](uint64_t, uint64_t) noexcept {},
+        []() noexcept {}, tick);
+    Check(!kept && !tracker.IsRegionCpuModified(address, page_size) &&
+              Protection(memory) == PAGE_READONLY,
+          "sticky: GPU-ever-written page must never become sticky");
+  }
+
+  // Invariant 3: ResetStickyState (unmap) clears GPU-ever-written so recycled range can promote.
+  tracker.ResetStickyState(address, page_size);
+  for (uint32_t tick = 30; tick <= 32; ++tick) {
+    tracker.InvalidateRegion(address, 1, [] {}, tick);
+    kept = tracker.ForEachUploadRange(
+        address, page_size, false, [](uint64_t, uint64_t) noexcept {},
+        []() noexcept {}, tick);
+  }
+  Check(kept && tracker.IsRegionCpuModified(address, page_size) && IsWritable(memory),
+        "sticky: ResetStickyState did not allow recycled range to promote");
+
+  tracker.MarkRegionAsCpuModified(address, page_size * 2);
+  Release(memory);
+}
+
 } // namespace
 
 namespace Libs::LibKernel::Memory {
@@ -1330,6 +1421,7 @@ int main(int argc, char **argv) {
   TestGpuUnmarkUsesRegionMask();
   TestFullRegionGpuUnmarkBatching();
   TestShardedCpuDirtyEpochs();
+  TestStickyCpuDirtyInvariants();
   TestFatalPaths();
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
   TestFaultOnProtectedStack();

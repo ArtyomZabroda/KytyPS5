@@ -160,6 +160,7 @@ public:
 	uint64_t         tick_accessed_last = 0;
 	uint64_t         last_gpu_tick      = 0;
 	size_t           lru_id             = 0;
+	uint64_t         lru_tick           = 0;
 	// Resident image heap elements that select this image.
 	std::atomic<uint32_t> heap_refs {0};
 

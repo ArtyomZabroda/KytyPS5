@@ -174,7 +174,11 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
 		}
 		m_allocated_chunks = InitialChunks;
 		m_write_chunk      = AcquireChunk(RecordChunk::DefaultSize);
-		m_record_thread    = std::jthread([this](std::stop_token stop) { RecordThread(stop); });
+		const char* env    = std::getenv("KYTY_HOST_COPY_THREAD");
+		if (env == nullptr || env[0] != '0') {
+			m_host_copies = std::make_unique<HostCopyQueue>();
+		}
+		m_record_thread = std::jthread([this](std::stop_token stop) { RecordThread(stop); });
 	}
 }
 
@@ -216,6 +220,7 @@ void CommandScheduler::Shutdown() {
 			m_record_thread.join();
 		}
 	}
+	m_host_copies.reset();
 	m_master.Wait(CurrentTick() - 1);
 	PopPendingOperations();
 	DrainPriorityOperations();
@@ -538,19 +543,24 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	m_command.m_active  = false;
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 
+	const uint64_t host_copy_seq = m_host_copies ? m_host_copies->Flush() : 0;
 	if (m_async_record) {
 		struct SubmitPayload {
 			uint64_t   tick;
+			uint64_t   host_copy_seq;
 			SubmitInfo submit;
 		};
 		auto* payload = AllocRecord(RecordOp::SubmitCommandBuffer, sizeof(SubmitPayload));
-		const SubmitPayload data {tick, submit};
+		const SubmitPayload data {tick, host_copy_seq, submit};
 		std::memcpy(payload, &data, sizeof(data));
 		FlushRecordChunk(true);
 		if (submit.num_wait_semaphores > 0 || submit.num_signal_semaphores > 0) {
 			DrainRecordThread();
 		}
 	} else {
+		if (m_host_copies && host_copy_seq != 0) {
+			m_host_copies->WaitFor(host_copy_seq);
+		}
 		SubmitDirect(submit, tick);
 	}
 	return tick;
@@ -741,9 +751,13 @@ void CommandScheduler::ReplayChunk(const RecordChunk& chunk) {
 			case RecordOp::SubmitCommandBuffer: {
 				struct SubmitPayload {
 					uint64_t   tick;
+					uint64_t   host_copy_seq;
 					SubmitInfo submit;
 				};
 				const auto payload = ReadPod<SubmitPayload>(ptr);
+				if (m_host_copies && payload.host_copy_seq != 0) {
+					m_host_copies->WaitFor(payload.host_copy_seq);
+				}
 				SubmitDirect(payload.submit, payload.tick);
 				break;
 			}

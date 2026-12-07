@@ -42,6 +42,11 @@ const bool g_async_readback_enabled = [] {
 	const char* env = std::getenv("KYTY_ASYNC_READBACK");
 	return env == nullptr || env[0] != '0';
 }();
+// KYTY_STICKY_CPU_DIRTY=0 disables keeping hot never-GPU-written pages CPU-dirty across uploads.
+const bool g_sticky_cpu_dirty_enabled = [] {
+	const char* env = std::getenv("KYTY_STICKY_CPU_DIRTY");
+	return env == nullptr || env[0] != '0';
+}();
 
 struct ReadbackBufStat {
 	uint64_t buffer_size = 0;
@@ -531,10 +536,18 @@ BufferCache::~BufferCache() {
 	}
 }
 
-void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
-	m_memory_tracker.InvalidateRegion(vaddr, size,
-	                                  [this, vaddr, size] { ReadMemory(vaddr, size, true); });
+void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size, bool is_guest_fault) {
+	const uint32_t fault_tick =
+	    (is_guest_fault && g_sticky_cpu_dirty_enabled)
+	        ? static_cast<uint32_t>(std::max<uint64_t>(1, m_scheduler.CurrentTick()))
+	        : 0;
+	m_memory_tracker.InvalidateRegion(
+	    vaddr, size, [this, vaddr, size] { ReadMemory(vaddr, size, true); }, fault_tick);
 	QueueBdaSync(vaddr, size);
+}
+
+void BufferCache::ResetStickyRange(uint64_t vaddr, uint64_t size) {
+	m_memory_tracker.ResetStickyState(vaddr, size);
 }
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
@@ -884,10 +897,23 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 }
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
-                                    bool is_texel_buffer) {
+                                    bool is_texel_buffer, bool* out_kept_sticky) {
+	if (out_kept_sticky != nullptr) {
+		*out_kept_sticky = false;
+	}
+	// Read-only lookups on clean ranges have nothing to upload: skip region creation/locking.
+	if (!is_written && !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+		if (is_texel_buffer) {
+			return SynchronizeBufferFromImage(buffer, vaddr, size);
+		}
+		return false;
+	}
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
-	m_memory_tracker.ForEachUploadRange(
+	// Draw/dispatch bindings always clean and re-protect CPU-dirty pages: leaving them sticky here
+	// would re-upload them on every EndDrawWindow() boundary. Sticky pages are restricted to
+	// SynchronizeBda(), which runs at submission/BDA boundaries.
+	(void)m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
 	    [&](uint64_t address, uint64_t bytes) noexcept {
 		    copies.emplace_back(total_size, buffer.Offset(address), bytes);
@@ -914,15 +940,26 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, total_size);
 
+	auto*      host_copies = m_scheduler.HostCopies();
+	const auto ring        = m_staging_buffer.Mapped();
+	const bool hand_over =
+	    host_copies != nullptr && m_staging_buffer.IsCoherent() && GuestGpu::IsGpuThread();
 	const auto source = UploadMemory(
 	    m_graphics, m_scheduler, m_staging_buffer, total_size, 4,
 	    vk::BufferUsageFlagBits::eTransferSrc, [&](uint8_t* mapped, uint64_t base_offset) {
+		    const bool in_ring =
+		        hand_over && mapped >= ring.data() && mapped < ring.data() + ring.size();
 		    size_t first = 0;
 		    for (const auto& upload: uploads) {
 			    for (auto& copy: copies.subspan(first, upload.end - first)) {
-				    const auto address = upload.buffer->CpuAddress() + copy.dstOffset;
-				    if (!LibKernel::Memory::CopySparseMemory(address, mapped + copy.srcOffset,
-					                                         copy.size)) {
+				    const auto  address = upload.buffer->CpuAddress() + copy.dstOffset;
+				    const void* backing =
+				        in_ring ? LibKernel::Memory::FindBackingPointer(address, copy.size)
+				                : nullptr;
+				    if (backing != nullptr) {
+					    host_copies->Copy(mapped + copy.srcOffset, backing, copy.size);
+				    } else if (!LibKernel::Memory::CopySparseMemory(
+				                   address, mapped + copy.srcOffset, copy.size)) {
 					    EXIT("BufferCache: failed to read sparse guest buffer memory\n");
 				    }
 				    copy.srcOffset += base_offset;
@@ -975,7 +1012,14 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
 		auto [mapped, offset] = m_stream_buffer.Map(size, alignment, false);
 		if (mapped != nullptr) {
-			if (!LibKernel::Memory::CopySparseMemory(vaddr, mapped, size)) {
+			auto*       host_copies = m_scheduler.HostCopies();
+			const void* backing     = (host_copies != nullptr && m_stream_buffer.IsCoherent() &&
+			                           GuestGpu::IsGpuThread())
+			                              ? LibKernel::Memory::FindBackingPointer(vaddr, size)
+			                              : nullptr;
+			if (backing != nullptr) {
+				host_copies->Copy(mapped, backing, size);
+			} else if (!LibKernel::Memory::CopySparseMemory(vaddr, mapped, size)) {
 				EXIT("BufferCache: failed to read sparse guest buffer memory\n");
 			}
 			m_stream_buffer.Commit();
@@ -1049,7 +1093,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	TouchBuffer(buffer);
 
 	const auto record_read_memo = [&]() noexcept {
-		if (!plain_read || cpu_epoch == 0) {
+		if (!plain_read || cpu_epoch == 0 || m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
 			return;
 		}
 		if (page_memo != nullptr) {
@@ -1379,6 +1423,11 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 		std::lock_guard lock(m_bda_sync_mutex);
 		return std::exchange(m_bda_sync, {});
 	}();
+	const uint32_t sticky_tick =
+	    g_sticky_cpu_dirty_enabled
+	        ? static_cast<uint32_t>(std::max<uint64_t>(1, m_scheduler.CurrentTick()))
+	        : 0;
+	RangeSet                    kept_ranges;
 	std::vector<vk::BufferCopy> copies;
 	std::vector<BufferUpload>   uploads;
 	uint64_t                    total_size = 0;
@@ -1394,7 +1443,7 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 				const auto last   = std::min(buffer.CpuAddress() + buffer.Size(), finish);
 				if (first < last) {
 					// Reads follow every range's protection; a write in between re-queues its page.
-					m_memory_tracker.ForEachUploadRange(
+					const bool kept_sticky = m_memory_tracker.ForEachUploadRange(
 					    first, last - first, false,
 					    [&](uint64_t address, uint64_t bytes) noexcept {
 						    if (uploads.empty() || uploads.back().buffer != &buffer) {
@@ -1404,11 +1453,18 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 						    uploads.back().end = copies.size();
 						    total_size += bytes;
 					    },
-					    []() noexcept {});
+					    []() noexcept {}, sticky_tick);
+					if (kept_sticky) {
+						kept_ranges.Add(first, last - first);
+					}
 				}
 			}
 		});
 	});
+	if (!kept_ranges.Empty()) {
+		std::lock_guard lock(m_bda_sync_mutex);
+		kept_ranges.ForEach([&](uint64_t begin, uint64_t end) { m_bda_sync.Add(begin, end - begin); });
+	}
 	UploadCopies(uploads, copies, total_size);
 }
 

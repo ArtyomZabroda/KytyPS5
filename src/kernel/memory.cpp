@@ -903,6 +903,10 @@ bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->CopySparseMemory<false>(vaddr, data, size);
 }
 
+const void* FindBackingPointer(uint64_t vaddr, uint64_t size) {
+	return g_guest_address_space->FindBackingPointer(vaddr, size);
+}
+
 bool CopySparseMemory(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->CopySparseMemory<true>(vaddr, data, size);
 }
