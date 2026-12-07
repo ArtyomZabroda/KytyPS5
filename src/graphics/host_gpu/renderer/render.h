@@ -91,6 +91,21 @@ struct SubmitInfo {
 	}
 };
 
+struct CompactDescriptorWrite {
+	uint32_t dst_binding;
+	uint32_t descriptor_count;
+	uint16_t descriptor_type;
+	uint8_t  is_buffer;
+	uint8_t  pad;
+};
+static_assert(sizeof(CompactDescriptorWrite) == 12);
+
+struct CompactDescriptorSpan {
+	CompactDescriptorWrite*   writes  = nullptr;
+	vk::DescriptorBufferInfo* buffers = nullptr;
+	vk::DescriptorImageInfo*  images  = nullptr;
+};
+
 class CommandBuffer {
 public:
 	~CommandBuffer() = default;
@@ -130,6 +145,11 @@ public:
 	void UpdateAndBindDescriptorSet(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
 	                                uint32_t first_set, vk::DescriptorSet set,
 	                                std::span<const vk::WriteDescriptorSet> writes) const;
+	CompactDescriptorSpan BeginCompactDescriptors(vk::PipelineBindPoint bind_point,
+	                                              vk::PipelineLayout layout, uint32_t set_index,
+	                                              vk::DescriptorSet dst_set, bool is_push,
+	                                              uint32_t write_count, uint32_t buffer_count,
+	                                              uint32_t image_count) const;
 	void BindDescriptorSets(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
 	                        uint32_t first_set, vk::DescriptorSet set) const;
 	void Draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,

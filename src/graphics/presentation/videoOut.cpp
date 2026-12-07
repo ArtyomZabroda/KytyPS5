@@ -29,6 +29,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fmt/format.h>
 #include <list>
 #include <thread>
@@ -1075,7 +1079,39 @@ void FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg) {
 			m_mutex.Lock();
 			continue;
 		}
-		m_submit_slot_cond_var.Wait(&m_mutex);
+		static const bool flip_wait_stats = [] {
+			const char* env = std::getenv("KYTY_GPU_WAIT_STATS");
+			return env != nullptr && std::strcmp(env, "0") != 0;
+		}();
+		if (flip_wait_stats && Libs::Graphics::GuestGpu::IsGpuThread()) {
+			const auto t0 = std::chrono::steady_clock::now();
+			m_submit_slot_cond_var.Wait(&m_mutex);
+			const auto ns = static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(
+			        std::chrono::steady_clock::now() - t0)
+			        .count());
+			static auto     win_start = std::chrono::steady_clock::now();
+			static uint64_t slot_n = 0, slot_ns = 0, slot_max = 0;
+			++slot_n;
+			slot_ns += ns;
+			slot_max = std::max(slot_max, ns);
+			const auto now = std::chrono::steady_clock::now();
+			if (now - win_start >= std::chrono::seconds(5)) {
+				const double secs = std::chrono::duration<double>(now - win_start).count();
+				std::fprintf(stderr,
+				             "[GpuWaitStats:FlipQueue:Slot] window=%.1fs n=%" PRIu64
+				             " total=%.2fms max=%.2fms\n",
+				             secs, slot_n, static_cast<double>(slot_ns) / 1e6,
+				             static_cast<double>(slot_max) / 1e6);
+				std::fflush(stderr);
+				win_start = now;
+				slot_n    = 0;
+				slot_ns   = 0;
+				slot_max  = 0;
+			}
+		} else {
+			m_submit_slot_cond_var.Wait(&m_mutex);
+		}
 	}
 }
 
@@ -1094,7 +1130,39 @@ void FlipQueue::Wait(VideoOutConfig& cfg, int index) {
 			m_mutex.Lock();
 			continue;
 		}
-		m_done_cond_var.Wait(&m_mutex);
+		static const bool flip_wait_stats = [] {
+			const char* env = std::getenv("KYTY_GPU_WAIT_STATS");
+			return env != nullptr && std::strcmp(env, "0") != 0;
+		}();
+		if (flip_wait_stats && Libs::Graphics::GuestGpu::IsGpuThread()) {
+			const auto t0 = std::chrono::steady_clock::now();
+			m_done_cond_var.Wait(&m_mutex);
+			const auto ns = static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(
+			        std::chrono::steady_clock::now() - t0)
+			        .count());
+			static auto     win_start = std::chrono::steady_clock::now();
+			static uint64_t wait_n = 0, wait_ns = 0, wait_max = 0;
+			++wait_n;
+			wait_ns += ns;
+			wait_max = std::max(wait_max, ns);
+			const auto now = std::chrono::steady_clock::now();
+			if (now - win_start >= std::chrono::seconds(5)) {
+				const double secs = std::chrono::duration<double>(now - win_start).count();
+				std::fprintf(stderr,
+				             "[GpuWaitStats:FlipQueue:Wait] window=%.1fs n=%" PRIu64
+				             " total=%.2fms max=%.2fms\n",
+				             secs, wait_n, static_cast<double>(wait_ns) / 1e6,
+				             static_cast<double>(wait_max) / 1e6);
+				std::fflush(stderr);
+				win_start = now;
+				wait_n    = 0;
+				wait_ns   = 0;
+				wait_max  = 0;
+			}
+		} else {
+			m_done_cond_var.Wait(&m_mutex);
+		}
 	}
 }
 

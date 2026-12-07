@@ -103,6 +103,8 @@ private:
 		PushConstants,
 		PushDescriptorSet,
 		UpdateAndBindDescriptorSet,
+		PushCompactDescriptors,
+		UpdateAndBindCompactDescriptors,
 		BindDescriptorSets,
 		Draw,
 		DrawIndexed,

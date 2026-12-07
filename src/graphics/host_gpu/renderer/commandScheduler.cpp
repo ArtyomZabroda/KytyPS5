@@ -8,7 +8,12 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <optional>
 
 #if defined(__linux__)
@@ -18,6 +23,76 @@
 namespace Libs::Graphics {
 
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
+
+namespace {
+
+const bool g_sched_wait_stats_enabled = [] {
+	const char* env = std::getenv("KYTY_GPU_WAIT_STATS");
+	return env != nullptr && std::strcmp(env, "0") != 0;
+}();
+
+struct SchedWaitStats {
+	std::mutex                            mutex;
+	std::chrono::steady_clock::time_point window_start = std::chrono::steady_clock::now();
+	uint64_t                              master_wait_n = 0, master_wait_ns = 0, master_wait_max_ns = 0;
+	uint64_t                              drain_record_n = 0, drain_record_ns = 0, drain_record_max_ns = 0;
+	uint64_t                              acquire_chunk_n = 0, acquire_chunk_ns = 0, acquire_chunk_max_ns = 0;
+	uint64_t                              prio_wait_n = 0, prio_wait_ns = 0, prio_wait_max_ns = 0;
+};
+
+SchedWaitStats g_sched_wait_stats;
+
+void RecordSchedWait(uint64_t SchedWaitStats::*count_ptr, uint64_t SchedWaitStats::*ns_ptr,
+                     uint64_t SchedWaitStats::*max_ptr, std::chrono::steady_clock::time_point t0) {
+	const auto ns = static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0)
+	        .count());
+	std::lock_guard lock(g_sched_wait_stats.mutex);
+	++(g_sched_wait_stats.*count_ptr);
+	g_sched_wait_stats.*ns_ptr += ns;
+	if (ns > g_sched_wait_stats.*max_ptr) {
+		g_sched_wait_stats.*max_ptr = ns;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - g_sched_wait_stats.window_start < std::chrono::seconds(5)) {
+		return;
+	}
+	const double secs = std::chrono::duration<double>(now - g_sched_wait_stats.window_start).count();
+	std::fprintf(
+	    stderr,
+	    "[GpuWaitStats:Scheduler] window=%.1fs master_wait{n=%" PRIu64 " total=%.2fms max=%.2fms}"
+	    " drain_record{n=%" PRIu64 " total=%.2fms max=%.2fms}"
+	    " acquire_chunk{n=%" PRIu64 " total=%.2fms max=%.2fms}"
+	    " prio_wait{n=%" PRIu64 " total=%.2fms max=%.2fms}\n",
+	    secs, g_sched_wait_stats.master_wait_n,
+	    static_cast<double>(g_sched_wait_stats.master_wait_ns) / 1e6,
+	    static_cast<double>(g_sched_wait_stats.master_wait_max_ns) / 1e6,
+	    g_sched_wait_stats.drain_record_n,
+	    static_cast<double>(g_sched_wait_stats.drain_record_ns) / 1e6,
+	    static_cast<double>(g_sched_wait_stats.drain_record_max_ns) / 1e6,
+	    g_sched_wait_stats.acquire_chunk_n,
+	    static_cast<double>(g_sched_wait_stats.acquire_chunk_ns) / 1e6,
+	    static_cast<double>(g_sched_wait_stats.acquire_chunk_max_ns) / 1e6,
+	    g_sched_wait_stats.prio_wait_n,
+	    static_cast<double>(g_sched_wait_stats.prio_wait_ns) / 1e6,
+	    static_cast<double>(g_sched_wait_stats.prio_wait_max_ns) / 1e6);
+	std::fflush(stderr);
+	g_sched_wait_stats.window_start         = now;
+	g_sched_wait_stats.master_wait_n        = 0;
+	g_sched_wait_stats.master_wait_ns       = 0;
+	g_sched_wait_stats.master_wait_max_ns   = 0;
+	g_sched_wait_stats.drain_record_n       = 0;
+	g_sched_wait_stats.drain_record_ns      = 0;
+	g_sched_wait_stats.drain_record_max_ns  = 0;
+	g_sched_wait_stats.acquire_chunk_n      = 0;
+	g_sched_wait_stats.acquire_chunk_ns     = 0;
+	g_sched_wait_stats.acquire_chunk_max_ns = 0;
+	g_sched_wait_stats.prio_wait_n          = 0;
+	g_sched_wait_stats.prio_wait_ns         = 0;
+	g_sched_wait_stats.prio_wait_max_ns     = 0;
+}
+
+} // namespace
 
 CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master)
     : m_graphics(graphics), m_master(master) {
@@ -187,7 +262,14 @@ void CommandScheduler::Finish() {
 		Submit();
 	}
 	DrainRecordThread();
-	m_master.Wait(CurrentTick() - 1);
+	if (g_sched_wait_stats_enabled) {
+		const auto t0 = std::chrono::steady_clock::now();
+		m_master.Wait(CurrentTick() - 1);
+		RecordSchedWait(&SchedWaitStats::master_wait_n, &SchedWaitStats::master_wait_ns,
+		                &SchedWaitStats::master_wait_max_ns, t0);
+	} else {
+		m_master.Wait(CurrentTick() - 1);
+	}
 	BeginNext();
 	PopPendingOperations();
 }
@@ -202,13 +284,27 @@ void CommandScheduler::Wait(uint64_t tick) {
 		const auto submitted_tick = Submit();
 		EXIT_IF(submitted_tick != tick);
 		DrainRecordThread();
-		m_master.Wait(tick);
+		if (g_sched_wait_stats_enabled) {
+			const auto t0 = std::chrono::steady_clock::now();
+			m_master.Wait(tick);
+			RecordSchedWait(&SchedWaitStats::master_wait_n, &SchedWaitStats::master_wait_ns,
+			                &SchedWaitStats::master_wait_max_ns, t0);
+		} else {
+			m_master.Wait(tick);
+		}
 		BeginNext();
 	} else {
 		if (m_async_record && tick > m_submitted_tick.load(std::memory_order_acquire)) {
 			DrainRecordThread();
 		}
-		m_master.Wait(tick);
+		if (g_sched_wait_stats_enabled) {
+			const auto t0 = std::chrono::steady_clock::now();
+			m_master.Wait(tick);
+			RecordSchedWait(&SchedWaitStats::master_wait_n, &SchedWaitStats::master_wait_ns,
+			                &SchedWaitStats::master_wait_max_ns, t0);
+		} else {
+			m_master.Wait(tick);
+		}
 	}
 }
 
@@ -336,13 +432,21 @@ void CommandScheduler::DrainPriorityOperations() {
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	EXIT_IF(g_deferred_callback_scheduler == this);
 	std::unique_lock lock(m_operation_mutex);
-	m_operation_available.wait(lock, [this, tick] {
-		const bool active_before_or_at =
-		    m_priority_active_tick != 0 && m_priority_active_tick <= tick;
-		const bool queued_before_or_at =
-		    !m_priority_operations.empty() && m_priority_operations.front().tick <= tick;
-		return !active_before_or_at && !queued_before_or_at;
-	});
+	auto             pred = [this, tick] {
+        const bool active_before_or_at =
+            m_priority_active_tick != 0 && m_priority_active_tick <= tick;
+        const bool queued_before_or_at =
+            !m_priority_operations.empty() && m_priority_operations.front().tick <= tick;
+        return !active_before_or_at && !queued_before_or_at;
+	};
+	if (g_sched_wait_stats_enabled && !pred()) {
+		const auto t0 = std::chrono::steady_clock::now();
+		m_operation_available.wait(lock, pred);
+		RecordSchedWait(&SchedWaitStats::prio_wait_n, &SchedWaitStats::prio_wait_ns,
+		                &SchedWaitStats::prio_wait_max_ns, t0);
+	} else {
+		m_operation_available.wait(lock, pred);
+	}
 }
 
 void CommandScheduler::RunOperation(Common::UniqueFunction<void>&& operation) {
@@ -481,7 +585,14 @@ std::unique_ptr<CommandScheduler::RecordChunk> CommandScheduler::AcquireChunk(si
 			return chunk;
 		}
 		++m_record_waiters;
-		m_record_cv.wait(lock, [this] { return !m_free_chunks.empty(); });
+		if (g_sched_wait_stats_enabled) {
+			const auto t0 = std::chrono::steady_clock::now();
+			m_record_cv.wait(lock, [this] { return !m_free_chunks.empty(); });
+			RecordSchedWait(&SchedWaitStats::acquire_chunk_n, &SchedWaitStats::acquire_chunk_ns,
+			                &SchedWaitStats::acquire_chunk_max_ns, t0);
+		} else {
+			m_record_cv.wait(lock, [this] { return !m_free_chunks.empty(); });
+		}
 		--m_record_waiters;
 	}
 }
@@ -519,7 +630,14 @@ void CommandScheduler::DrainRecordThread() {
 		return;
 	}
 	++m_record_waiters;
-	m_record_cv.wait(lock, [this] { return m_record_queue.empty() && !m_record_busy; });
+	if (g_sched_wait_stats_enabled) {
+		const auto t0 = std::chrono::steady_clock::now();
+		m_record_cv.wait(lock, [this] { return m_record_queue.empty() && !m_record_busy; });
+		RecordSchedWait(&SchedWaitStats::drain_record_n, &SchedWaitStats::drain_record_ns,
+		                &SchedWaitStats::drain_record_max_ns, t0);
+	} else {
+		m_record_cv.wait(lock, [this] { return m_record_queue.empty() && !m_record_busy; });
+	}
 	--m_record_waiters;
 }
 
@@ -605,7 +723,8 @@ std::span<const T> ReadSpan(const std::byte*& ptr, uint32_t count) {
 } // namespace
 
 void CommandScheduler::ReplayChunk(const RecordChunk& chunk) {
-	size_t offset = 0;
+	std::vector<vk::WriteDescriptorSet> scratch_writes;
+	size_t                              offset = 0;
 	while (offset < chunk.used) {
 		const std::byte* base = chunk.data.get() + offset;
 		RecordHeader     hdr {};
@@ -696,10 +815,10 @@ void CommandScheduler::ReplayChunk(const RecordChunk& chunk) {
 				const auto writes_src    = ReadSpan<vk::WriteDescriptorSet>(ptr, p.write_count);
 				const auto buffer_infos  = ReadSpan<vk::DescriptorBufferInfo>(ptr, p.buffer_count);
 				const auto image_infos   = ReadSpan<vk::DescriptorImageInfo>(ptr, p.image_count);
-				std::vector<vk::WriteDescriptorSet> writes(writes_src.begin(), writes_src.end());
+				scratch_writes.assign(writes_src.begin(), writes_src.end());
 				size_t buf_cursor = 0;
 				size_t img_cursor = 0;
-				for (auto& w: writes) {
+				for (auto& w: scratch_writes) {
 					if (hdr.op == RecordOp::UpdateAndBindDescriptorSet) {
 						w.dstSet = p.dst_set;
 					}
@@ -714,10 +833,57 @@ void CommandScheduler::ReplayChunk(const RecordChunk& chunk) {
 				}
 				if (hdr.op == RecordOp::PushDescriptorSet) {
 					m_command.m_buffer.pushDescriptorSetKHR(p.bind_point, p.layout, p.set_index,
-					                                        p.write_count, writes.data());
+					                                        p.write_count, scratch_writes.data());
 				} else {
-					m_graphics.device.updateDescriptorSets(p.write_count, writes.data(), 0,
-					                                       nullptr);
+					m_graphics.device.updateDescriptorSets(p.write_count, scratch_writes.data(),
+					                                       0, nullptr);
+					m_command.m_buffer.bindDescriptorSets(p.bind_point, p.layout, p.set_index, 1,
+					                                      &p.dst_set, 0, nullptr);
+				}
+				break;
+			}
+			case RecordOp::PushCompactDescriptors:
+			case RecordOp::UpdateAndBindCompactDescriptors: {
+				struct Payload {
+					vk::PipelineBindPoint bind_point;
+					vk::PipelineLayout    layout;
+					uint32_t              set_index;
+					vk::DescriptorSet     dst_set;
+					uint32_t              write_count;
+					uint32_t              buffer_count;
+					uint32_t              image_count;
+				};
+				const auto p            = ReadPod<Payload>(ptr);
+				const auto compact      = ReadSpan<CompactDescriptorWrite>(ptr, p.write_count);
+				const auto buffer_infos = ReadSpan<vk::DescriptorBufferInfo>(ptr, p.buffer_count);
+				const auto image_infos  = ReadSpan<vk::DescriptorImageInfo>(ptr, p.image_count);
+				scratch_writes.resize(p.write_count);
+				size_t buf_cursor = 0;
+				size_t img_cursor = 0;
+				for (uint32_t i = 0; i < p.write_count; ++i) {
+					const auto& cw = compact[i];
+					auto&       w  = scratch_writes[i];
+					w              = vk::WriteDescriptorSet {};
+					w.dstSet       = hdr.op == RecordOp::UpdateAndBindCompactDescriptors
+					                     ? p.dst_set
+					                     : vk::DescriptorSet {};
+					w.dstBinding      = cw.dst_binding;
+					w.descriptorCount = cw.descriptor_count;
+					w.descriptorType  = static_cast<vk::DescriptorType>(cw.descriptor_type);
+					if (cw.is_buffer != 0) {
+						w.pBufferInfo = buffer_infos.data() + buf_cursor;
+						buf_cursor += cw.descriptor_count;
+					} else {
+						w.pImageInfo = image_infos.data() + img_cursor;
+						img_cursor += cw.descriptor_count;
+					}
+				}
+				if (hdr.op == RecordOp::PushCompactDescriptors) {
+					m_command.m_buffer.pushDescriptorSetKHR(p.bind_point, p.layout, p.set_index,
+					                                        p.write_count, scratch_writes.data());
+				} else {
+					m_graphics.device.updateDescriptorSets(p.write_count, scratch_writes.data(),
+					                                       0, nullptr);
 					m_command.m_buffer.bindDescriptorSets(p.bind_point, p.layout, p.set_index, 1,
 					                                      &p.dst_set, 0, nullptr);
 				}
@@ -1215,6 +1381,37 @@ void CommandBuffer::PushDescriptorSet(vk::PipelineBindPoint bind_point, vk::Pipe
 		m_buffer.pushDescriptorSetKHR(bind_point, layout, set,
 		                              static_cast<uint32_t>(writes.size()), writes.data());
 	}
+}
+
+CompactDescriptorSpan CommandBuffer::BeginCompactDescriptors(
+    vk::PipelineBindPoint bind_point, vk::PipelineLayout layout, uint32_t set_index,
+    vk::DescriptorSet dst_set, bool is_push, uint32_t write_count, uint32_t buffer_count,
+    uint32_t image_count) const {
+	struct Payload {
+		vk::PipelineBindPoint bind_point;
+		vk::PipelineLayout    layout;
+		uint32_t              set_index;
+		vk::DescriptorSet     dst_set;
+		uint32_t              write_count;
+		uint32_t              buffer_count;
+		uint32_t              image_count;
+	};
+	const size_t bytes = Common::AlignUp(sizeof(Payload), 8) +
+	                     Common::AlignUp(sizeof(CompactDescriptorWrite) * write_count, 8) +
+	                     Common::AlignUp(sizeof(vk::DescriptorBufferInfo) * buffer_count, 8) +
+	                     Common::AlignUp(sizeof(vk::DescriptorImageInfo) * image_count, 8);
+	const auto op = is_push ? CommandScheduler::RecordOp::PushCompactDescriptors
+	                        : CommandScheduler::RecordOp::UpdateAndBindCompactDescriptors;
+	auto*      ptr = m_scheduler.AllocRecord(op, bytes);
+	Payload    p {bind_point, layout, set_index, dst_set, write_count, buffer_count, image_count};
+	WritePod(ptr, p);
+	CompactDescriptorSpan span {};
+	span.writes = reinterpret_cast<CompactDescriptorWrite*>(ptr);
+	ptr += Common::AlignUp(sizeof(CompactDescriptorWrite) * write_count, 8);
+	span.buffers = reinterpret_cast<vk::DescriptorBufferInfo*>(ptr);
+	ptr += Common::AlignUp(sizeof(vk::DescriptorBufferInfo) * buffer_count, 8);
+	span.images = reinterpret_cast<vk::DescriptorImageInfo*>(ptr);
+	return span;
 }
 
 void CommandBuffer::UpdateAndBindDescriptorSet(

@@ -1050,7 +1050,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     const PipelineCache::Pipeline&     pipeline,
                                     std::span<PreparedBindings* const> prepared_bindings) {
 	KYTY_PROFILER_FUNCTION();
-	size_t                         image_descriptor_count = 0;
+	size_t                         write_count             = 0;
+	size_t                         buffer_descriptor_count = 0;
+	size_t                         image_descriptor_count  = 0;
 	ShaderRecompiler::IR::PushData push_data;
 	bool                           has_push_data = false;
 	for (const auto* prepared: prepared_bindings) {
@@ -1058,9 +1060,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
 			const auto index = std::countr_zero(mask);
 			const auto count = program.bindings.descriptor_counts[index];
+			++write_count;
 			if (index >= ShaderRecompiler::IR::FirstImageBinding &&
 			    index <= static_cast<size_t>(BindingKind::Samplers)) {
 				image_descriptor_count += count;
+			} else {
+				buffer_descriptor_count += count;
 			}
 		}
 		EXIT_IF(!(pipeline.push_stages & NativeShaderStage(program.stage)));
@@ -1068,9 +1073,16 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	if (pipeline.uses_image_heap) {
 		m_context.GetImageHeap().Commit(buffer, pipeline_bind_point, pipeline.pipeline_layout);
 	}
-	m_descriptor_images.resize(image_descriptor_count);
-	m_descriptor_writes.clear();
-	size_t image_cursor = 0;
+
+	const bool use_compact = buffer.IsAsyncRecording() && write_count > 0;
+	CompactDescriptorSpan compact {};
+	if (!use_compact) {
+		m_descriptor_images.resize(image_descriptor_count);
+		m_descriptor_writes.clear();
+	}
+	size_t                                  write_cursor  = 0;
+	size_t                                  buffer_cursor = 0;
+	size_t                                  image_cursor  = 0;
 	std::array<vk::DescriptorBufferInfo, 2> address_buffers;
 
 	for (auto* prepared: prepared_bindings) {
@@ -1127,24 +1139,54 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			}
 			binding.layout = image.backing.state.layout;
 		}
+		if (program.bindings.UsesPushData()) {
+			std::ranges::copy(prepared->shader_data,
+			                  push_data.dwords.begin() + program.bindings.push_data_start_dword);
+			has_push_data = true;
+		}
+	}
 
+	if (has_push_data) {
+		buffer.PushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0, sizeof(push_data),
+		                     push_data.dwords.data());
+	}
+
+	if (write_count == 0) {
+		return;
+	}
+
+	vk::DescriptorSet dst_set = nullptr;
+	if (use_compact) {
+		if (!pipeline.uses_push_descriptors) {
+			dst_set = m_context.GetDescriptorHeap().Commit(pipeline.descriptor_set_layout);
+		}
+		compact = buffer.BeginCompactDescriptors(
+		    pipeline_bind_point, pipeline.pipeline_layout, 0, dst_set,
+		    pipeline.uses_push_descriptors, static_cast<uint32_t>(write_count),
+		    static_cast<uint32_t>(buffer_descriptor_count),
+		    static_cast<uint32_t>(image_descriptor_count));
+	}
+
+	for (auto* prepared: prepared_bindings) {
+		const auto& program     = prepared->runtime->module->info;
+		auto&       descriptors = *prepared;
 		std::array<size_t, ShaderRecompiler::IR::ImageBindingCount> image_starts {};
 		for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
-			const auto index = std::countr_zero(mask);
-			const auto kind = static_cast<BindingKind>(index);
-			vk::WriteDescriptorSet write {};
-			write.dstBinding = ShaderRecompiler::IR::NativeBinding(program.stage, kind);
-			write.descriptorType = NativeDescriptorType(kind);
-			write.descriptorCount = program.bindings.descriptor_counts[index];
+			const auto index      = std::countr_zero(mask);
+			const auto kind       = static_cast<BindingKind>(index);
+			const auto dst_bind   = ShaderRecompiler::IR::NativeBinding(program.stage, kind);
+			const auto desc_type  = NativeDescriptorType(kind);
+			const auto desc_count = program.bindings.descriptor_counts[index];
 			const auto image_start = image_cursor;
+			const vk::DescriptorBufferInfo* buf_src = nullptr;
 			if (ShaderRecompiler::IR::ImageBindingResourceClass(kind) !=
 			    ShaderRecompiler::IR::ImageResourceClass::None) {
 				image_starts[ShaderRecompiler::IR::ImageBindingIndex(kind)] = image_start;
-				image_cursor += write.descriptorCount;
+				image_cursor += desc_count;
 			} else {
 				switch (kind) {
 					case BindingKind::Buffers:
-						write.pBufferInfo = descriptors.buffers.data();
+						buf_src = descriptors.buffers.data();
 						break;
 					case BindingKind::BdaPagetable:
 					case BindingKind::FaultBuffer: {
@@ -1154,7 +1196,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 						                             : cache.GetFaultBuffer();
 						auto& view = address_buffers[kind == BindingKind::FaultBuffer];
 						view = {bda_buffer->Handle(), 0, bda_buffer->Size()};
-						write.pBufferInfo = &view;
+						buf_src = &view;
 						break;
 					}
 					case BindingKind::FlattenedSrt:
@@ -1170,47 +1212,58 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 							view = &descriptors.shared_memory;
 						}
 						EXIT_IF(view->buffer == nullptr);
-						write.pBufferInfo = view;
+						buf_src = view;
 						break;
 					}
-					case BindingKind::Samplers:
+					case BindingKind::Samplers: {
+						auto* img_dst = use_compact ? compact.images : m_descriptor_images.data();
 						for (const auto sampler: descriptors.samplers) {
-							m_descriptor_images[image_cursor++] = {sampler, nullptr, vk::ImageLayout::eUndefined};
+							img_dst[image_cursor++] = {sampler, nullptr, vk::ImageLayout::eUndefined};
 						}
 						break;
+					}
 					case BindingKind::Count: EXIT("invalid descriptor binding kind");
 				}
 			}
-			if (image_cursor != image_start) {
-				write.pImageInfo = m_descriptor_images.data() + image_start;
+			if (use_compact) {
+				auto& cw            = compact.writes[write_cursor++];
+				cw.dst_binding      = dst_bind;
+				cw.descriptor_count = desc_count;
+				cw.descriptor_type  = static_cast<uint16_t>(desc_type);
+				cw.is_buffer        = buf_src != nullptr ? 1 : 0;
+				cw.pad              = 0;
+				if (buf_src != nullptr) {
+					std::memcpy(compact.buffers + buffer_cursor, buf_src,
+					            sizeof(vk::DescriptorBufferInfo) * desc_count);
+					buffer_cursor += desc_count;
+				}
+			} else {
+				vk::WriteDescriptorSet write {};
+				write.dstBinding      = dst_bind;
+				write.descriptorType  = desc_type;
+				write.descriptorCount = desc_count;
+				write.pBufferInfo     = buf_src;
+				if (image_cursor != image_start) {
+					write.pImageInfo = m_descriptor_images.data() + image_start;
+				}
+				m_descriptor_writes.push_back(write);
 			}
-			m_descriptor_writes.push_back(write);
 		}
+		auto* img_dst = use_compact ? compact.images : m_descriptor_images.data();
 		for (uint32_t i = 0; i < program.info.images.size(); ++i) {
 			const auto& resource = program.info.images[i];
-			const auto& texture = descriptors.images[i];
+			const auto& texture  = descriptors.images[i];
 			if (resource.heap) continue;
-			const auto kind = *ShaderRecompiler::IR::DescriptorBindingForImage(resource);
+			const auto kind  = *ShaderRecompiler::IR::DescriptorBindingForImage(resource);
 			const auto start = image_starts[ShaderRecompiler::IR::ImageBindingIndex(kind)] +
 			                   resource.descriptor_index;
 			for (uint32_t mip = 0; mip < resource.mip_count; ++mip) {
-				m_descriptor_images[start + mip] = MakeImageInfo(texture, mip);
+				img_dst[start + mip] = MakeImageInfo(texture, mip);
 			}
 		}
-
-		if (program.bindings.UsesPushData()) {
-			std::ranges::copy(prepared->shader_data,
-			                  push_data.dwords.begin() + program.bindings.push_data_start_dword);
-			has_push_data = true;
-		}
 	}
 
-	if (has_push_data) {
-		buffer.PushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0, sizeof(push_data),
-		                     push_data.dwords.data());
-	}
-
-	if (!m_descriptor_writes.empty()) {
+	if (!use_compact && !m_descriptor_writes.empty()) {
 		if (pipeline.uses_push_descriptors) {
 			buffer.PushDescriptorSet(pipeline_bind_point, pipeline.pipeline_layout, 0,
 			                         m_descriptor_writes);
