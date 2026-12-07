@@ -32,6 +32,7 @@ public:
 	void ConfigurePipeline(size_t ring_size, PipelineItemFn fn, void* ctx);
 	void PublishPipelineItem(uint64_t new_produce_idx);
 	bool TryClaimPipelineItem(uint64_t expected_idx);
+	bool TryClaimAnyPipelineItem(uint64_t& claimed_idx);
 	void WaitPipelineIdle();
 	void PollFaultRequests();
 

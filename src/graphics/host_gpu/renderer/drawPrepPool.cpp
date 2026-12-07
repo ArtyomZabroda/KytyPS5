@@ -124,7 +124,7 @@ void DrawPrepWorkerPool::ConfigurePipeline(size_t ring_size, PipelineItemFn fn, 
 }
 
 void DrawPrepWorkerPool::PublishPipelineItem(uint64_t new_produce_idx) {
-	m_pipe_produce_idx.store(new_produce_idx, std::memory_order_release);
+	m_pipe_produce_idx.store(new_produce_idx, std::memory_order_seq_cst);
 	if (m_sleeping_workers.load(std::memory_order_seq_cst) != 0) {
 		{
 			std::lock_guard lock(m_mutex);
@@ -137,6 +137,18 @@ bool DrawPrepWorkerPool::TryClaimPipelineItem(uint64_t expected_idx) {
 	uint64_t expected = expected_idx;
 	return m_pipe_claim_idx.compare_exchange_strong(
 	    expected, expected_idx + 1, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+bool DrawPrepWorkerPool::TryClaimAnyPipelineItem(uint64_t& claimed_idx) {
+	uint64_t idx = m_pipe_claim_idx.load(std::memory_order_acquire);
+	while (idx < m_pipe_produce_idx.load(std::memory_order_acquire)) {
+		if (m_pipe_claim_idx.compare_exchange_weak(idx, idx + 1, std::memory_order_acq_rel,
+		                                           std::memory_order_acquire)) {
+			claimed_idx = idx;
+			return true;
+		}
+	}
+	return false;
 }
 
 void DrawPrepWorkerPool::WaitPipelineIdle() {
@@ -202,7 +214,7 @@ void DrawPrepWorkerPool::WorkerLoop(std::stop_token stop, size_t worker_idx) {
 					CpuPause();
 				}
 				if (got_work ||
-				    std::chrono::steady_clock::now() - spin_start >= std::chrono::microseconds(40)) {
+				    std::chrono::steady_clock::now() - spin_start >= std::chrono::microseconds(250)) {
 					break;
 				}
 			}

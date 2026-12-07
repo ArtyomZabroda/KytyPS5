@@ -520,10 +520,12 @@ void GuestGpu::ThreadRun(void* data) {
 		    "GPU: command processor assigned to the core of logical processor {}.\n", processor));
 	}
 
+	uint32_t blocked_spins = 0;
 	for (;;) {
 		Submission                   submission;
 		Common::UniqueFunction<void> command;
 		bool                         should_stop = false;
+		bool                         brief_spin  = false;
 		{
 			Common::LockGuard lock(gpu->m_queue_mutex);
 			while (gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping) {
@@ -545,6 +547,7 @@ void GuestGpu::ThreadRun(void* data) {
 				} else {
 					gpu->m_work_available.Wait(&gpu->m_queue_mutex);
 				}
+				blocked_spins = 0;
 			}
 			if (gpu->m_stopping && gpu->m_commands.empty() && gpu->m_submission_count == 0) {
 				gpu->m_processing = false;
@@ -566,32 +569,55 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 				if (selected_queue < 0) {
 					gpu->m_processing = false;
-					if (g_gpu_wait_stats_enabled) {
-						const auto t0 = std::chrono::steady_clock::now();
-						gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
-						auto&      s  = g_thread_run_wait_stats;
-						const auto ns = ElapsedNs(t0);
-						++s.wait_for_100_cnt;
-						s.wait_for_100_ns += ns;
-						s.wait_for_100_max_ns = std::max(s.wait_for_100_max_ns, ns);
-						MaybeReportThreadRunWaitStats();
-					} else {
-						gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
-					}
-					for (auto& queue: gpu->m_queues) {
-						if (!queue.empty()) {
-							queue.front().blocked = false;
+					if (blocked_spins < 16u) {
+						++blocked_spins;
+						for (auto& queue: gpu->m_queues) {
+							if (!queue.empty()) {
+								queue.front().blocked = false;
+							}
 						}
+						brief_spin = true;
+					} else {
+						const uint32_t wait_us = (blocked_spins < 24u) ? 20u : 100u;
+						if (blocked_spins < 24u) {
+							++blocked_spins;
+						}
+						if (g_gpu_wait_stats_enabled) {
+							const auto t0 = std::chrono::steady_clock::now();
+							gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, wait_us);
+							auto&      s  = g_thread_run_wait_stats;
+							const auto ns = ElapsedNs(t0);
+							++s.wait_for_100_cnt;
+							s.wait_for_100_ns += ns;
+							s.wait_for_100_max_ns = std::max(s.wait_for_100_max_ns, ns);
+							MaybeReportThreadRunWaitStats();
+						} else {
+							gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, wait_us);
+						}
+						for (auto& queue: gpu->m_queues) {
+							if (!queue.empty()) {
+								queue.front().blocked = false;
+							}
+						}
+						continue;
 					}
-					continue;
+				} else {
+					auto& queue = gpu->m_queues[static_cast<uint32_t>(selected_queue)];
+					submission  = std::move(queue.front());
+					queue.pop_front();
+					gpu->m_submission_count--;
+					gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
+					gpu->m_processing = true;
 				}
-				auto& queue = gpu->m_queues[static_cast<uint32_t>(selected_queue)];
-				submission  = std::move(queue.front());
-				queue.pop_front();
-				gpu->m_submission_count--;
-				gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
-				gpu->m_processing = true;
 			}
+		}
+		if (brief_spin) {
+			for (int i = 0; i < 64; ++i) {
+#if defined(__x86_64__) || defined(_M_X64)
+				__builtin_ia32_pause();
+#endif
+			}
+			continue;
 		}
 		if (should_stop) {
 			gpu->m_gfx_cp->BufferWait();
@@ -605,6 +631,7 @@ void GuestGpu::ThreadRun(void* data) {
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
 				command();
 			}
+			blocked_spins = 0;
 
 			Common::LockGuard lock(gpu->m_queue_mutex);
 			gpu->m_processing = false;
@@ -619,6 +646,9 @@ void GuestGpu::ThreadRun(void* data) {
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
 			return gpu->Process(submission);
 		}();
+		if (complete || submission.execution.MadeProgress()) {
+			blocked_spins = 0;
+		}
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
 		if (!complete) {
@@ -924,6 +954,12 @@ void CommandProcessor::ConsumeOnePreparedDraw(CommandBuffer& cmd, RenderExecutor
 		} else {
 			while (!item.ready.load(std::memory_order_acquire)) {
 				pool.PollFaultRequests();
+				uint64_t help_idx = 0;
+				if (pool.TryClaimAnyPipelineItem(help_idx)) {
+					PrepareBatchItem(pool.WorkerCount(),
+					                 static_cast<size_t>(help_idx & (MAX_DRAW_BATCH - 1)));
+					continue;
+				}
 #if defined(__x86_64__) || defined(_M_X64)
 				__builtin_ia32_pause();
 #endif
@@ -1004,7 +1040,7 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 	pool.PublishPipelineItem(m_pipe_produce_idx);
 
 	const size_t queued = static_cast<size_t>(m_pipe_produce_idx - m_pipe_consume_idx);
-	if (queued >= 32 &&
+	if (queued >= 4 &&
 	    m_draw_batch_ring[static_cast<size_t>(m_pipe_consume_idx & (MAX_DRAW_BATCH - 1))]
 	        .ready.load(std::memory_order_acquire)) {
 		ConsumeOnePreparedDraw(CurrentBuffer(), m_renderer.GetRenderExecutor());
@@ -1199,7 +1235,7 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 	pool.PublishPipelineItem(m_pipe_produce_idx);
 
 	const size_t queued = static_cast<size_t>(m_pipe_produce_idx - m_pipe_consume_idx);
-	if (queued >= 32 &&
+	if (queued >= 4 &&
 	    m_draw_batch_ring[static_cast<size_t>(m_pipe_consume_idx & (MAX_DRAW_BATCH - 1))]
 	        .ready.load(std::memory_order_acquire)) {
 		ConsumeOnePreparedDraw(CurrentBuffer(), m_renderer.GetRenderExecutor());
