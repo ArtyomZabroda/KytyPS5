@@ -37,14 +37,17 @@ protected:
 	~ImageHeapSource() = default;
 };
 
+struct DeferredImageHeapRequest;
+
 struct SrtRuntime {
-	std::span<const uint32_t> user_data;
-	uint64_t                  shader_base                = 0;
-	void*                     userdata                   = nullptr;
-	SrtMemoryReader           read_specialization_memory = nullptr;
-	std::span<const uint32_t> workgroup_counts;
-	uint64_t                  indirect_args_address = 0;
-	ImageHeapSource*          image_heap            = nullptr;
+	std::span<const uint32_t>            user_data;
+	uint64_t                             shader_base                = 0;
+	void*                                userdata                   = nullptr;
+	SrtMemoryReader                      read_specialization_memory = nullptr;
+	std::span<const uint32_t>            workgroup_counts;
+	uint64_t                             indirect_args_address = 0;
+	ImageHeapSource*                     image_heap            = nullptr;
+	std::vector<DeferredImageHeapRequest>* deferred_image_heaps = nullptr;
 };
 
 class SrtReadCapture {

@@ -1498,6 +1498,91 @@ void TestShaderCacheRecords() {
         "damaged resource plan was accepted");
 }
 
+void TestDeferredImageHeapMatchesImmediate() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  struct MockHeap final : ImageHeapSource {
+    std::vector<DescriptorValue> kinds;
+    bool Acquire(const ImageHeapRequest &, ImageHeapView &view) override {
+      view = {.slots = 0x123456789abcull, .slot_count = 36u, .kinds = kinds};
+      return true;
+    }
+  };
+
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Pixel;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  auto &block = AddValueBlock(program);
+  auto &table_lo = block.AppendNewInst(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(0))});
+  auto &table_hi = block.AppendNewInst(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(1))});
+  auto &table_w2 = block.AppendNewInst(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(2))});
+  auto &table_w3 = block.AppendNewInst(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(3))});
+
+  DescriptorSource table_src;
+  table_src.dword_count = 4;
+  table_src.dwords = {Value(&table_lo), Value(&table_hi), Value(&table_w2), Value(&table_w3)};
+  program.descriptor_sources.push_back(table_src);
+
+  DescriptorSource img_src;
+  img_src.dword_count = 8;
+  img_src.indirect_descriptor = DescriptorSource::IndirectDescriptor{
+      .table_source = 0,
+      .table_stride = 32,
+      .table_scalar = true,
+  };
+  program.descriptor_sources.push_back(img_src);
+  program.info.images.push_back({
+      .source = 1,
+      .resource_class = ImageResourceClass::Sampled,
+      .dimension = Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+      .mip_mode = ImageMipMode::None,
+  });
+
+  const ResourcePlan plan = Extract(program);
+
+  MockHeap heap;
+  DescriptorValue kind0{.dword_count = 8};
+  kind0.dwords[0] = 0x100u;
+  kind0.dwords[1] = static_cast<uint32_t>(Libs::Graphics::Prospero::BufferFormat::k8_8_8_8UNorm) << 20u;
+  kind0.dwords[3] = Libs::Graphics::DstSel(4, 5, 6, 7) |
+                    (static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2D) << 28u);
+  heap.kinds.push_back(kind0);
+
+  const uint32_t user_data[4] = {0x2000u, 0u, 0x20u << 16u, 8u};
+
+  ResourceSnapshot imm_snap;
+  ResourceSpecialization imm_spec;
+  SrtRuntime imm_rt{
+      .user_data = user_data,
+      .read_specialization_memory = nullptr,
+      .image_heap = &heap,
+  };
+  Check(MaterializeResources(plan, imm_rt, imm_snap, imm_spec),
+        "immediate image heap materialization failed");
+
+  std::vector<DeferredImageHeapRequest> deferred;
+  ResourceSnapshot def_snap;
+  ResourceSpecialization def_spec;
+  SrtRuntime def_rt{
+      .user_data = user_data,
+      .read_specialization_memory = nullptr,
+      .image_heap = nullptr,
+      .deferred_image_heaps = &deferred,
+  };
+  Check(MaterializeResources(plan, def_rt, def_snap, def_spec),
+        "deferred image heap materialization failed");
+  Check(deferred.size() == 1u, "expected 1 deferred image heap request");
+  Check(CompleteDeferredImageHeaps(plan, heap, deferred, def_snap, def_spec),
+        "completing deferred image heap failed");
+
+  Check(def_spec == imm_spec, "deferred specialization did not match immediate");
+  Check(def_snap.flattened_srt == imm_snap.flattened_srt,
+        "deferred flattened_srt did not match immediate");
+  Check(def_snap.images == imm_snap.images, "deferred images did not match immediate");
+  Check(def_snap.specialization_reads == imm_snap.specialization_reads,
+        "deferred specialization_reads did not match immediate");
+}
+
 } // namespace
 
 namespace Common {
@@ -1535,6 +1620,7 @@ int main() {
   for (const bool atomic64 : {false, true}) TestUnreachedImageIgnoresSharedDescriptor(atomic64);
   for (const bool mixed : {false, true}) TestIndirectImageSamplerClasses(mixed);
   TestShaderCacheRecords();
+  TestDeferredImageHeapMatchesImmediate();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;
 }

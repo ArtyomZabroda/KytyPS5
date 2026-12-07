@@ -51,6 +51,12 @@ struct ResourceSpecialization {
 	bool operator==(const ResourceSpecialization&) const = default;
 };
 
+struct DeferredImageHeapRequest {
+	uint32_t                      resource_index = 0;
+	ImageHeapRequest              request {};
+	ResourceSpecialization::Image root_resource {};
+};
+
 uint64_t BufferBindingSize(const BufferResource& resource, const ShaderBufferResource& descriptor);
 
 // Extracts the descriptor/SRT value graph before resource specialization. The returned plan owns
@@ -65,6 +71,11 @@ bool                 LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePl
 // Refreshes cached resources and specialization in place. A failed refresh must not be used.
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
+
+// Completes deferred resident image heap acquisitions on the owning GPU thread.
+bool CompleteDeferredImageHeaps(const ResourcePlan& program, ImageHeapSource& image_heap,
+                                std::span<const DeferredImageHeapRequest> requests,
+                                ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
 
 // Applies an already-derived specialization to native IR before layout and emission.
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization);

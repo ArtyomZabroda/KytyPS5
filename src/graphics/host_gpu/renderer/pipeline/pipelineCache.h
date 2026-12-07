@@ -220,12 +220,14 @@ public:
 	};
 
 	struct DeferredPsImageHeap {
-		const void*                                  program           = nullptr;
-		ShaderParams                                 params            {};
-		ShaderRecompiler::IR::PushData::Window       push_window       {};
-		uint32_t                                     color_output_mask = 0;
-		const void*                                  vs_program        = nullptr;
-		ShaderRecompiler::IR::ResourceSpecialization vs_specialization {};
+		const void*                                                   program           = nullptr;
+		ShaderParams                                                  params            {};
+		ShaderRecompiler::IR::PushData::Window                        push_window       {};
+		uint32_t                                                      color_output_mask = 0;
+		const void*                                                   vs_program        = nullptr;
+		ShaderRecompiler::IR::ResourceSpecialization                  vs_specialization {};
+		ShaderRecompiler::IR::ResourceSpecialization                  ps_specialization {};
+		std::vector<ShaderRecompiler::IR::DeferredImageHeapRequest>   deferred_heaps;
 	};
 
 	// Reads the shaders and registers bound in `command` into the state's shader stages.

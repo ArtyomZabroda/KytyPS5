@@ -1168,6 +1168,21 @@ bool PipelineCache::TryPrepareGraphicsProgramsReadOnly(
 					return false;
 				}
 			}
+			deferred_ps->deferred_heaps.clear();
+			const auto ps_udata =
+			    std::span(ps_params.user_data).first(ps_params.user_data_count);
+			ShaderRecompiler::IR::SrtRuntime ps_runtime {
+			    .user_data                  = ps_udata,
+			    .shader_base                = ps_params.Base(),
+			    .read_specialization_memory = ReadShaderGuestMemory,
+			    .image_heap                 = nullptr,
+			    .deferred_image_heaps       = &deferred_ps->deferred_heaps,
+			};
+			if (!ShaderRecompiler::IR::MaterializeResources(
+			        ps_cached->resource_plan, ps_runtime, ps_resources,
+			        deferred_ps->ps_specialization)) {
+				return false;
+			}
 			const auto vs_udata =
 			    std::span(vs_params.user_data).first(vs_params.user_data_count);
 			ShaderRecompiler::IR::SrtRuntime vs_runtime {
@@ -1219,16 +1234,10 @@ bool PipelineCache::CompleteDeferredImageHeapDraw(
 	if (ps_cached == nullptr || vs_cached == nullptr || m_image_heap == nullptr) {
 		return false;
 	}
-	const auto ps_udata =
-	    std::span(deferred.params.user_data).first(deferred.params.user_data_count);
-	ShaderRecompiler::IR::SrtRuntime ps_runtime {
-	    .user_data                  = ps_udata,
-	    .shader_base                = deferred.params.Base(),
-	    .read_specialization_memory = ReadShaderGuestMemory,
-	    .image_heap                 = m_image_heap,
-	};
-	if (!ShaderRecompiler::IR::MaterializeResources(ps_cached->resource_plan, ps_runtime,
-	                                                ps_resources, scratch.specialization)) {
+	scratch.specialization = deferred.ps_specialization;
+	if (!ShaderRecompiler::IR::CompleteDeferredImageHeaps(
+	        ps_cached->resource_plan, *m_image_heap, deferred.deferred_heaps, ps_resources,
+	        scratch.specialization)) {
 		return false;
 	}
 	auto                push_data = deferred.push_window;

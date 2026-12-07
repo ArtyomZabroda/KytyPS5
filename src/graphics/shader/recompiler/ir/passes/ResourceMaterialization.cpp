@@ -747,26 +747,32 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				const auto& image = program.info.images[resource_index];
 				// A resident heap maps slot words instead of materializing its entries.
-				ImageHeapView view;
-				if (image_heap && runtime.image_heap != nullptr &&
-				    image.resource_class == ImageResourceClass::Sampled &&
-				    image.mip_mode != ImageMipMode::Dynamic &&
-				    runtime.image_heap->Acquire({table_base, table_size, step, first, count, &image},
-				                                view)) {
-					snapshot.specialization_reads.emplace_back(table_base, table_size);
-					if (view.kinds.empty()) return true;
-					auto root = root_resource;
-					root.indirect_root = resource_index;
-					root.indirect_mapping_offset = static_cast<uint32_t>(snapshot.flattened_srt.size());
-					root.heap = true;
-					specializations[resource_index] = root;
-					snapshot.flattened_srt.insert(snapshot.flattened_srt.end(),
-					    {view.slot_count, static_cast<uint32_t>(view.slots), static_cast<uint32_t>(view.slots >> 32u)});
-					for (const auto& kind: view.kinds) {
-						descriptors.push_back(kind);
-						specializations.push_back(root);
+				if (image_heap && image.resource_class == ImageResourceClass::Sampled &&
+				    image.mip_mode != ImageMipMode::Dynamic) {
+					const ImageHeapRequest req {table_base, table_size, step, first, count, &image};
+					if (runtime.image_heap == nullptr && runtime.deferred_image_heaps != nullptr) {
+						runtime.deferred_image_heaps->push_back(
+						    {resource_index, req, root_resource});
+						snapshot.specialization_reads.emplace_back(table_base, table_size);
+						return true;
 					}
-					return true;
+					ImageHeapView view;
+					if (runtime.image_heap != nullptr && runtime.image_heap->Acquire(req, view)) {
+						snapshot.specialization_reads.emplace_back(table_base, table_size);
+						if (view.kinds.empty()) return true;
+						auto root = root_resource;
+						root.indirect_root = resource_index;
+						root.indirect_mapping_offset = static_cast<uint32_t>(snapshot.flattened_srt.size());
+						root.heap = true;
+						specializations[resource_index] = root;
+						snapshot.flattened_srt.insert(snapshot.flattened_srt.end(),
+						    {view.slot_count, static_cast<uint32_t>(view.slots), static_cast<uint32_t>(view.slots >> 32u)});
+						for (const auto& kind: view.kinds) {
+							descriptors.push_back(kind);
+							specializations.push_back(root);
+						}
+						return true;
+					}
 				}
 			}
 			// Affine SMEM offsets wrap in U32 before adding the aligned immediate.
@@ -1861,6 +1867,40 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		}
 	}
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
+	return BuildResourceSpecialization(program, snapshot, specialization);
+}
+
+bool CompleteDeferredImageHeaps(const ResourcePlan& program, ImageHeapSource& image_heap,
+                                std::span<const DeferredImageHeapRequest> requests,
+                                ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
+	if (requests.empty()) {
+		return true;
+	}
+	bool added_children = false;
+	for (const auto& deferred: requests) {
+		ImageHeapView view;
+		if (!image_heap.Acquire(deferred.request, view)) {
+			return false;
+		}
+		if (view.kinds.empty()) {
+			continue;
+		}
+		added_children = true;
+		auto root = deferred.root_resource;
+		root.indirect_root = deferred.resource_index;
+		root.indirect_mapping_offset = static_cast<uint32_t>(snapshot.flattened_srt.size());
+		root.heap = true;
+		specialization.images[deferred.resource_index] = root;
+		snapshot.flattened_srt.insert(snapshot.flattened_srt.end(),
+		    {view.slot_count, static_cast<uint32_t>(view.slots), static_cast<uint32_t>(view.slots >> 32u)});
+		for (const auto& kind: view.kinds) {
+			snapshot.images.push_back(kind);
+			specialization.images.push_back(root);
+		}
+	}
+	if (!added_children) {
+		return true;
+	}
 	return BuildResourceSpecialization(program, snapshot, specialization);
 }
 
