@@ -371,6 +371,9 @@ void BufferCache::WaitPendingAsyncRange(uint64_t vaddr, uint64_t size) {
 	if (tick == 0) {
 		return;
 	}
+	if (tick == m_scheduler.CurrentTick()) {
+		m_scheduler.Flush();
+	}
 	// Queued downloads belong to command buffers already submitted by BufferFlush.
 	m_scheduler.WaitPriorityOperations(tick);
 	DrainCompletedAsyncDownloads();
@@ -539,6 +542,147 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
+	}
+	if (g_async_readback_enabled && !GuestGpu::IsGpuThread() &&
+	    !DrawPrepWorkerPool::IsWorkerThread()) {
+		uint64_t prev_guest_wait_ns = 0;
+		for (int attempt = 0;; ++attempt) {
+			uint64_t wait_tick = 0;
+			m_scheduler.Context().GetGpu().SendCommandSync([&] {
+				auto& stats = g_read_memory_stats;
+				if (g_gpu_wait_stats_enabled && prev_guest_wait_ns != 0) {
+					++stats.async_wait_cnt;
+					stats.async_wait_ns += prev_guest_wait_ns;
+					stats.async_wait_max_ns = std::max(stats.async_wait_max_ns, prev_guest_wait_ns);
+					prev_guest_wait_ns      = 0;
+				}
+				if (is_write && !IsRegionRegistered(vaddr, size)) {
+					wait_tick = 0;
+					return;
+				}
+				auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
+				if (g_gpu_wait_stats_enabled && attempt == 0) {
+					++stats.calls_total;
+					++(is_write ? stats.calls_write : stats.calls_read);
+				}
+				DrainCompletedAsyncDownloads();
+				if (const uint64_t pending_tick = PendingAsyncTickForRange(vaddr, size);
+				    pending_tick != 0) {
+					if (attempt < 2) {
+						if (pending_tick == m_scheduler.CurrentTick()) {
+							m_scheduler.Flush();
+						}
+						wait_tick = pending_tick;
+						return;
+					}
+					WaitPendingAsyncRange(vaddr, size);
+				}
+				if (IsRegionGpuModified(vaddr, size)) {
+					const auto start =
+					    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
+					const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
+					                          buffer.CpuAddress() + buffer.Size());
+					if (attempt < 2 && m_scheduler.Active()) {
+						std::vector<GuestRange> ranges;
+						m_gpu_modified_ranges.ForEachInRange(
+						    start, end - start, [&](uint64_t first, uint64_t last) {
+							    const auto begin = Common::AlignDown(first, TRACKER_PAGE_SIZE);
+							    const auto limit = Common::AlignUp(last, TRACKER_PAGE_SIZE);
+							    if (!ranges.empty() && begin <= ranges.back().End()) {
+								    ranges.back().size =
+								        std::max(ranges.back().End(), limit) - ranges.back().address;
+							    } else {
+								    ranges.push_back({begin, limit - begin});
+							    }
+						    });
+						if (!ranges.empty()) {
+							const auto id = m_next_async_download_id++;
+							if (g_gpu_wait_stats_enabled) {
+								g_last_dl_timing = {};
+							}
+							if (DownloadBufferMemory<true>(buffer, start, end - start, id)) {
+								const auto tick = m_scheduler.CurrentTick();
+								if (buffer.readback_hits < UINT32_MAX) ++buffer.readback_hits;
+								m_pending_async_downloads.push_back(
+								    {id, tick, std::move(ranges)});
+								m_scheduler.Flush();
+								if (g_gpu_wait_stats_enabled) {
+									const auto& t = g_last_dl_timing;
+									++stats.downloads_total;
+									++(is_write ? stats.downloads_write : stats.downloads_read);
+									stats.total_download_bytes += t.bytes;
+									stats.total_copy_ranges += t.copy_ranges;
+									auto& b       = stats.per_buffer[buffer.CpuAddress()];
+									b.buffer_size = buffer.Size();
+									++b.calls;
+									++(is_write ? b.write_calls : b.read_calls);
+									b.total_bytes += t.bytes;
+									b.copy_ranges += t.copy_ranges;
+								}
+								wait_tick = tick;
+								return;
+							}
+						}
+					}
+					if (g_gpu_wait_stats_enabled) {
+						g_last_dl_timing = {};
+						const auto t0    = std::chrono::steady_clock::now();
+						const bool done  = DownloadBufferMemory<false>(buffer, start, end - start);
+						const auto dl_ns = static_cast<uint64_t>(
+						    std::chrono::duration_cast<std::chrono::nanoseconds>(
+						        std::chrono::steady_clock::now() - t0)
+						        .count());
+						if (done) {
+							if (buffer.readback_hits < UINT32_MAX) ++buffer.readback_hits;
+							const auto& t = g_last_dl_timing;
+							++stats.downloads_total;
+							++(is_write ? stats.downloads_write : stats.downloads_read);
+							stats.total_download_bytes += t.bytes;
+							stats.total_copy_ranges += t.copy_ranges;
+							stats.sched_wait_ns += t.sched_wait_ns;
+							stats.sched_wait_max_ns =
+							    std::max(stats.sched_wait_max_ns, t.sched_wait_ns);
+							stats.prio_wait_ns += t.prio_wait_ns;
+							stats.total_dl_ns += dl_ns;
+							auto& b       = stats.per_buffer[buffer.CpuAddress()];
+							b.buffer_size = buffer.Size();
+							++b.calls;
+							++(is_write ? b.write_calls : b.read_calls);
+							b.wait_ns += t.sched_wait_ns + t.prio_wait_ns;
+							b.total_bytes += t.bytes;
+							b.copy_ranges += t.copy_ranges;
+							UnmarkCleanGpuPages(start, end);
+						}
+					} else if (DownloadBufferMemory<false>(buffer, start, end - start)) {
+						if (buffer.readback_hits < UINT32_MAX) ++buffer.readback_hits;
+						UnmarkCleanGpuPages(start, end);
+					}
+				} else if (g_gpu_wait_stats_enabled && attempt == 0) {
+					++stats.skipped_not_gpu_dirty;
+				}
+				if (g_gpu_wait_stats_enabled) {
+					MaybeReportReadMemoryStats(stats);
+				}
+				if (is_write) {
+					m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
+					QueueBdaSync(vaddr, size);
+				}
+				wait_tick = 0;
+			});
+			if (wait_tick == 0) {
+				return;
+			}
+			if (g_gpu_wait_stats_enabled) {
+				const auto t0 = std::chrono::steady_clock::now();
+				m_scheduler.WaitPriorityOperations(wait_tick);
+				prev_guest_wait_ns = static_cast<uint64_t>(
+				    std::chrono::duration_cast<std::chrono::nanoseconds>(
+				        std::chrono::steady_clock::now() - t0)
+				        .count());
+			} else {
+				m_scheduler.WaitPriorityOperations(wait_tick);
+			}
+		}
 	}
 	auto read_fn = [this, vaddr, size, is_write] {
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
