@@ -387,6 +387,14 @@ int LowestCpuInList(const std::vector<int>& cpus) {
 	return *std::ranges::min_element(cpus);
 }
 
+bool SoftGpuAffinityEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* env = std::getenv("KYTY_SOFT_GPU_AFFINITY");
+		return env != nullptr && env[0] != '\0' && env[0] != '0';
+	}();
+	return enabled;
+}
+
 void ApplyLowPriorityNice(uint64_t host_tid, Thread::GuestThreadTier tier, int guest_priority) {
 	if (tier != Thread::GuestThreadTier::Low || host_tid == 0) {
 		return;
@@ -482,6 +490,11 @@ public:
 		}
 		if (role == Thread::HostThreadRole::HostBackground && tid != 0) {
 			(void)setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 10);
+		} else if (SoftGpuAffinityEnabled() && tid != 0 &&
+		           (role == Thread::HostThreadRole::GpuPrimary || IsGpuWorkerRole(role))) {
+			if (setpriority(PRIO_PROCESS, static_cast<id_t>(tid), -5) == 0) {
+				m_can_boost_gpu_nice = true;
+			}
 		}
 		ApplyHostAffinityUnlocked(pt, role);
 		if ((role == Thread::HostThreadRole::GpuPrimary || IsGpuWorkerRole(role)) &&
@@ -541,7 +554,11 @@ public:
 		if (BuildGuestCpuSetUnlocked(host_tid, tier, guest_mask, &cpuset)) {
 			pthread_setaffinity_np(pt, sizeof(cpuset), &cpuset);
 		}
-		ApplyLowPriorityNice(host_tid, tier, guest_priority);
+		if (tier == Thread::GuestThreadTier::Low) {
+			ApplyLowPriorityNice(host_tid, tier, guest_priority);
+		} else if (SoftGpuAffinityEnabled() && !m_can_boost_gpu_nice && host_tid != 0) {
+			(void)setpriority(PRIO_PROCESS, static_cast<id_t>(host_tid), 4);
+		}
 	}
 
 	void UnregisterGuest(uint64_t host_tid) {
@@ -686,9 +703,26 @@ private:
 			m_gpu_pool_worker_mask = BuildCpuSetFromList(m_plan.gpu_pool_worker_cpus);
 			m_gpu_pool_isolated.store(false, std::memory_order_release);
 		}
-		m_guest_all_mask       = BuildCpuSetFromList(m_plan.guest_all_cpus);
-		m_guest_pool_mask      = BuildCpuSetFromList(m_plan.guest_pool_cpus);
-		m_guest_core6_mask     = BuildCpuSetFromList(m_plan.guest_core6_cpus);
+		if (SoftGpuAffinityEnabled()) {
+			// Keep Thread_Gpu's primary physical core 100% exclusive while letting guest threads
+			// spill onto idle GpuWorker/GpuPoolWorker cores at lower nice priority.
+			cpu_set_t soft_guest = m_allowed;
+			for (const int cpu: m_plan.gpu_primary_cpus) {
+				if (cpu >= 0 && cpu < CPU_SETSIZE) {
+					CPU_CLR(cpu, &soft_guest);
+				}
+			}
+			if (CPU_COUNT(&soft_guest) == 0) {
+				soft_guest = m_allowed;
+			}
+			m_guest_all_mask   = soft_guest;
+			m_guest_pool_mask  = soft_guest;
+			m_guest_core6_mask = soft_guest;
+		} else {
+			m_guest_all_mask   = BuildCpuSetFromList(m_plan.guest_all_cpus);
+			m_guest_pool_mask  = BuildCpuSetFromList(m_plan.guest_pool_cpus);
+			m_guest_core6_mask = BuildCpuSetFromList(m_plan.guest_core6_cpus);
+		}
 		m_host_background_mask = BuildCpuSetFromList(m_plan.host_background_cpus);
 	}
 
@@ -983,6 +1017,7 @@ private:
 	std::thread                             m_monitor_thread;
 	bool                                    m_monitor_started        = false;
 	bool                                    m_stop_monitor           = false;
+	bool                                    m_can_boost_gpu_nice     = false;
 	int                                     m_active_gpu_workers      = 0;
 	int                                     m_active_gpu_pool_workers = 0;
 	int                                     m_current_budget          = 0;
@@ -1464,6 +1499,7 @@ private:
 	bool                                    m_valid                  = false;
 	bool                                    m_monitor_started        = false;
 	bool                                    m_stop_monitor           = false;
+	bool                                    m_can_boost_gpu_nice     = false;
 	int                                     m_active_gpu_workers      = 0;
 	int                                     m_active_gpu_pool_workers = 0;
 	int                                     m_current_budget          = 0;
