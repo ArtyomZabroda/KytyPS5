@@ -387,7 +387,7 @@ private:
 	};
 	static constexpr uint32_t COMMITTED_SPAN_BITS = 10;
 
-	static constexpr uint32_t TEXTURE_RESOLVE_CACHE_SETS = 512;
+	static constexpr uint32_t TEXTURE_RESOLVE_CACHE_SETS = 2048;
 	static constexpr uint32_t TEXTURE_RESOLVE_CACHE_WAYS = 2;
 	struct TextureResolveCacheEntry {
 		uint64_t                resource_flags     = 0;

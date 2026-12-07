@@ -21,8 +21,8 @@ public:
 	// The image set, a stencil plane record or the surface metadata changed.
 	void                   Invalidate() noexcept { m_epoch++; }
 	[[nodiscard]] uint64_t Epoch() const noexcept { return m_epoch; }
-	// The stamp of a FindImage whose first loop matched `found` among `candidates` images.
-	[[nodiscard]] ResolveStamp Stamp(const ImageInfo& info, size_t candidates, ImageId found) const;
+	// The stamp of a FindImage whose result can be reused while m_epoch is unchanged.
+	[[nodiscard]] ResolveStamp Stamp(const ImageInfo& info, bool cacheable, ImageId found) const;
 	// Whether FindImage, given the same inputs, would find `id` again; if so, accesses it as
 	// FindImage does.
 	[[nodiscard]] bool Reuse(ImageId id, const ResolveStamp& stamp);

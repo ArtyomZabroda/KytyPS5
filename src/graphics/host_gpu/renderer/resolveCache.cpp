@@ -15,10 +15,11 @@ static bool SameRegisters(const T& a, const T& b) {
 	return std::memcmp(&a, &b, sizeof(T)) == 0;
 }
 
-ResolveStamp ResolveCache::Stamp(const ImageInfo& info, size_t candidates, ImageId found) const {
-	// Only the sole image at the range is found again. Textures bind a stencil plane record's
+ResolveStamp ResolveCache::Stamp(const ImageInfo& info, bool cacheable, ImageId found) const {
+	// Direct FindImage hits without block-alias resolution (and sole freshly inserted images)
+	// resolve identically while m_epoch is unchanged. Textures bind a stencil plane record's
 	// depth owner, so a reuse would not access the record.
-	if (candidates != 1 || !found || m_context.GetTextureCache().m_slot_images[found].depth_id) {
+	if (!cacheable || !found || m_context.GetTextureCache().m_slot_images[found].depth_id) {
 		return {};
 	}
 	const auto kind = info.metadata.kind;

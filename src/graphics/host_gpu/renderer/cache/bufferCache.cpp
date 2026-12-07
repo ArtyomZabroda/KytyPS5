@@ -37,6 +37,86 @@ constexpr uint64_t DownloadWindowSize = 512 * 1024;
 
 // Diagnostics for Thread_Gpu sleeps; enabled with KYTY_GPU_WAIT_STATS=1.
 const bool g_gpu_wait_stats_enabled = std::getenv("KYTY_GPU_WAIT_STATS") != nullptr;
+const bool g_cache_stats_enabled    = [] {
+	const char* v = std::getenv("KYTY_CACHE_STATS");
+	return v != nullptr && v[0] != '\0' && v[0] != '0';
+}();
+
+struct BufferObtainStats {
+	uint64_t total                 = 0;
+	uint64_t stream_hit            = 0;
+	uint64_t stream_new            = 0;
+	uint64_t page_memo_hit         = 0;
+	uint64_t obtain_memo_hit       = 0;
+	uint64_t written_memo_hit      = 0;
+	uint64_t synced_hit            = 0;
+	uint64_t sync_call             = 0;
+	uint64_t miss_cpu_epoch_zero   = 0;
+	uint64_t miss_cpu_epoch_diff   = 0;
+	uint64_t miss_buf_epoch_diff   = 0;
+	uint64_t miss_tag_or_bits      = 0;
+	uint64_t is_written_total      = 0;
+	uint64_t is_texel_total        = 0;
+	uint64_t first_buf_epoch       = 0;
+	uint64_t first_sync_epoch      = 0;
+	uint64_t first_gpu_clean_epoch = 0;
+	bool     have_first_epochs     = false;
+	std::chrono::steady_clock::time_point window_start = std::chrono::steady_clock::now();
+};
+
+BufferObtainStats g_obtain_stats;
+
+void MaybeReportObtainStats(uint64_t buf_epoch, uint64_t sync_epoch, uint64_t gpu_clean_epoch) {
+	auto& s = g_obtain_stats;
+	if (!s.have_first_epochs) {
+		s.first_buf_epoch       = buf_epoch;
+		s.first_sync_epoch      = sync_epoch;
+		s.first_gpu_clean_epoch = gpu_clean_epoch;
+		s.have_first_epochs     = true;
+	}
+	if ((s.total & 4095u) != 0) {
+		return;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	const auto elapsed_ms =
+	    std::chrono::duration_cast<std::chrono::milliseconds>(now - s.window_start).count();
+	if (elapsed_ms < 5000) {
+		return;
+	}
+	const double pct = s.total > 0 ? 100.0 / static_cast<double>(s.total) : 0.0;
+	std::printf(
+	    "[CacheStats:BufferObtain] %.1fs total=%llu (w=%llu texel=%llu) "
+	    "hits{page=%.1f%%(%llu) memo=%.1f%%(%llu) written=%.1f%%(%llu) stream=%.1f%%(%llu) "
+	    "synced=%.1f%%(%llu)} stream_new=%llu sync_call=%.1f%%(%llu) "
+	    "memo_miss{cpu0=%llu cpu_diff=%llu buf_diff=%llu tag=%llu} "
+	    "epochs{buf=+%llu sync=+%llu gpu_clean=+%llu}\n",
+	    static_cast<double>(elapsed_ms) / 1000.0, static_cast<unsigned long long>(s.total),
+	    static_cast<unsigned long long>(s.is_written_total),
+	    static_cast<unsigned long long>(s.is_texel_total),
+	    static_cast<double>(s.page_memo_hit) * pct,
+	    static_cast<unsigned long long>(s.page_memo_hit),
+	    static_cast<double>(s.obtain_memo_hit) * pct,
+	    static_cast<unsigned long long>(s.obtain_memo_hit),
+	    static_cast<double>(s.written_memo_hit) * pct,
+	    static_cast<unsigned long long>(s.written_memo_hit),
+	    static_cast<double>(s.stream_hit) * pct,
+	    static_cast<unsigned long long>(s.stream_hit),
+	    static_cast<double>(s.synced_hit) * pct,
+	    static_cast<unsigned long long>(s.synced_hit),
+	    static_cast<unsigned long long>(s.stream_new),
+	    static_cast<double>(s.sync_call) * pct,
+	    static_cast<unsigned long long>(s.sync_call),
+	    static_cast<unsigned long long>(s.miss_cpu_epoch_zero),
+	    static_cast<unsigned long long>(s.miss_cpu_epoch_diff),
+	    static_cast<unsigned long long>(s.miss_buf_epoch_diff),
+	    static_cast<unsigned long long>(s.miss_tag_or_bits),
+	    static_cast<unsigned long long>(buf_epoch - s.first_buf_epoch),
+	    static_cast<unsigned long long>(sync_epoch - s.first_sync_epoch),
+	    static_cast<unsigned long long>(gpu_clean_epoch - s.first_gpu_clean_epoch));
+	std::fflush(stdout);
+	s              = {};
+	s.window_start = now;
+}
 // KYTY_ASYNC_READBACK=0 disables proactive downloads of buffers the guest reads back.
 const bool g_async_readback_enabled = [] {
 	const char* env = std::getenv("KYTY_ASYNC_READBACK");
@@ -189,7 +269,11 @@ void BufferCache::Unregister(BufferId id) {
 template <bool insert>
 void BufferCache::ChangeRegister(BufferId id) {
 	auto& buffer = m_slot_buffers[id];
-	m_buffer_set_epoch++;
+	if constexpr (!insert) {
+		// Only removing/merging an existing buffer invalidates cached BufferIds; inserting a
+		// non-overlapping buffer cannot alias any previously cached BufferId.
+		m_buffer_set_epoch++;
+	}
 	PageTable::PageRange pages {};
 	EXIT_IF(!(GuestRange {buffer.CpuAddress(), buffer.Size()}.Valid()) ||
 	        !PageTable::TryGetPageRange(buffer.CpuAddress(), buffer.Size(), pages));
@@ -1094,6 +1178,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
+	if (g_cache_stats_enabled) {
+		++g_obtain_stats.total;
+		if (is_written) ++g_obtain_stats.is_written_total;
+		if (is_texel_buffer) ++g_obtain_stats.is_texel_total;
+		MaybeReportObtainStats(m_buffer_set_epoch, m_sync_epoch, RegionManager::GpuCleanEpoch());
+	}
 
 	if (!is_written && size <= CACHING_PAGESIZE &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
@@ -1106,6 +1196,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		if (copy.vaddr == vaddr && copy.size == size && copy.window == m_draw_window &&
 		    copy.tick == tick &&
 		    m_stream_buffer.Position() - copy.position <= m_stream_buffer.Size() / 8) {
+			if (g_cache_stats_enabled) ++g_obtain_stats.stream_hit;
 			return {&m_stream_buffer, copy.offset};
 		}
 		const auto alignment = std::max<uint64_t>(
@@ -1124,41 +1215,88 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			}
 			m_stream_buffer.Commit();
 			copy = {vaddr, size, m_draw_window, tick, offset, m_stream_buffer.Position()};
+			if (g_cache_stats_enabled) ++g_obtain_stats.stream_new;
 			return {&m_stream_buffer, offset};
 		}
 	}
 
-	const bool  plain_read = !is_written && !is_texel_buffer;
-	const auto  page       = vaddr >> CACHING_PAGEBITS;
-	const bool  in_page    = plain_read && ((vaddr + size - 1) >> CACHING_PAGEBITS) == page;
-	PageMemo*   page_memo  = nullptr;
-	ObtainMemo* memo       = nullptr;
-	uint64_t    cpu_epoch  = 0;
-	uint32_t    page_bits  = 0;
+	const bool     plain_read = !is_written && !is_texel_buffer;
+	const auto     page       = vaddr >> CACHING_PAGEBITS;
+	const bool     in_page    = plain_read && ((vaddr + size - 1) >> CACHING_PAGEBITS) == page;
+	PageMemoSet*   page_set   = nullptr;
+	ObtainMemoSet* memo_set   = nullptr;
+	uint64_t       cpu_epoch  = 0;
+	uint32_t       page_bits  = 0;
 	if (plain_read) {
 		// Read before any lookup/sync: a CPU write after this point advances the shard epoch.
 		cpu_epoch = m_memory_tracker.CpuDirtyEpoch(vaddr, size);
 		if (in_page) {
-			page_memo = &m_page_memo[(page * 0x9e3779b97f4a7c15ull) >> (64u - PAGE_MEMO_BITS)];
+			page_set = &m_page_memo[(page * 0x9e3779b97f4a7c15ull) >> (64u - PAGE_MEMO_BITS)];
 			const auto first = (vaddr & (CACHING_PAGESIZE - 1)) / TRACKER_PAGE_SIZE;
 			const auto last  = ((vaddr + size - 1) & (CACHING_PAGESIZE - 1)) / TRACKER_PAGE_SIZE;
 			page_bits        = ((2u << last) - 1u) & ~((1u << first) - 1u);
-			if (cpu_epoch != 0 && page_memo->page == page &&
-			    page_memo->buffer_epoch == m_buffer_set_epoch &&
-			    page_memo->cpu_epoch == cpu_epoch &&
-			    (page_memo->clean & page_bits) == page_bits) {
-				auto& buffer = m_slot_buffers[page_memo->id];
-				TouchBuffer(buffer);
-				return {&buffer, vaddr - page_memo->buffer_address};
+			if (cpu_epoch != 0) {
+				for (uint32_t way = 0; way < 2u; ++way) {
+					const auto& pm = page_set->ways[way];
+					if (pm.page == page && pm.buffer_epoch == m_buffer_set_epoch &&
+					    pm.cpu_epoch == cpu_epoch && (pm.clean & page_bits) == page_bits) {
+						if (g_cache_stats_enabled) ++g_obtain_stats.page_memo_hit;
+						auto& buffer = m_slot_buffers[pm.id];
+						TouchBuffer(buffer);
+						return {&buffer, vaddr - pm.buffer_address};
+					}
+				}
+			}
+			if (g_cache_stats_enabled) {
+				if (cpu_epoch == 0) {
+					++g_obtain_stats.miss_cpu_epoch_zero;
+				} else {
+					bool matched_page = false;
+					bool buf_diff     = false;
+					for (const auto& pm: page_set->ways) {
+						if (pm.page == page && (pm.clean & page_bits) == page_bits) {
+							matched_page = true;
+							buf_diff     = (pm.buffer_epoch != m_buffer_set_epoch);
+							break;
+						}
+					}
+					if (!matched_page) ++g_obtain_stats.miss_tag_or_bits;
+					else if (buf_diff) ++g_obtain_stats.miss_buf_epoch_diff;
+					else ++g_obtain_stats.miss_cpu_epoch_diff;
+				}
 			}
 		} else {
 			const auto hash = (vaddr ^ (size * 0x9e3779b97f4a7c15ull)) * 0x9e3779b97f4a7c15ull;
-			memo            = &m_obtain_memo[hash >> (64u - OBTAIN_MEMO_BITS)];
-			if (cpu_epoch != 0 && memo->vaddr == vaddr && memo->size == size &&
-			    memo->buffer_epoch == m_buffer_set_epoch && memo->cpu_epoch == cpu_epoch) {
-				auto& buffer = m_slot_buffers[memo->id];
-				TouchBuffer(buffer);
-				return {&buffer, memo->offset};
+			memo_set        = &m_obtain_memo[hash >> (64u - OBTAIN_MEMO_BITS)];
+			if (cpu_epoch != 0) {
+				for (uint32_t way = 0; way < 2u; ++way) {
+					const auto& m = memo_set->ways[way];
+					if (m.vaddr == vaddr && m.size == size &&
+					    m.buffer_epoch == m_buffer_set_epoch && m.cpu_epoch == cpu_epoch) {
+						if (g_cache_stats_enabled) ++g_obtain_stats.obtain_memo_hit;
+						auto& buffer = m_slot_buffers[m.id];
+						TouchBuffer(buffer);
+						return {&buffer, m.offset};
+					}
+				}
+			}
+			if (g_cache_stats_enabled) {
+				if (cpu_epoch == 0) {
+					++g_obtain_stats.miss_cpu_epoch_zero;
+				} else {
+					bool matched_tag = false;
+					bool buf_diff    = false;
+					for (const auto& m: memo_set->ways) {
+						if (m.vaddr == vaddr && m.size == size) {
+							matched_tag = true;
+							buf_diff    = (m.buffer_epoch != m_buffer_set_epoch);
+							break;
+						}
+					}
+					if (!matched_tag) ++g_obtain_stats.miss_tag_or_bits;
+					else if (buf_diff) ++g_obtain_stats.miss_buf_epoch_diff;
+					else ++g_obtain_stats.miss_cpu_epoch_diff;
+				}
 			}
 		}
 	}
@@ -1176,6 +1314,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		    written->cpu_epoch == written_cpu_epoch &&
 		    written->gpu_epoch == written_gpu_epoch &&
 		    (IsBufferInvalid(id) || id == written->id)) {
+			if (g_cache_stats_enabled) ++g_obtain_stats.written_memo_hit;
 			auto& buffer = m_slot_buffers[written->id];
 			TouchBuffer(buffer);
 			InvalidateReadOnlySyncCache();
@@ -1199,28 +1338,44 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		if (!plain_read || cpu_epoch == 0 || m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
 			return;
 		}
-		if (page_memo != nullptr) {
+		if (page_set != nullptr) {
 			const auto page_address = page << CACHING_PAGEBITS;
-			if (page_memo->page == page && page_memo->buffer_epoch == m_buffer_set_epoch &&
-			    page_memo->cpu_epoch == cpu_epoch && page_memo->id == id) {
-				page_memo->clean |= page_bits;
-			} else if (buffer.IsInBounds(page_address, CACHING_PAGESIZE)) {
+			for (auto& pm: page_set->ways) {
+				if (pm.page == page && pm.buffer_epoch == m_buffer_set_epoch &&
+				    pm.cpu_epoch == cpu_epoch && pm.id == id) {
+					pm.clean |= page_bits;
+					return;
+				}
+			}
+			if (buffer.IsInBounds(page_address, CACHING_PAGESIZE)) {
 				const bool all_clean =
 				    !m_memory_tracker.IsRegionCpuModified(page_address, CACHING_PAGESIZE);
-				*page_memo = {.page           = page,
-				              .buffer_epoch   = m_buffer_set_epoch,
-				              .cpu_epoch      = cpu_epoch,
-				              .buffer_address = buffer.CpuAddress(),
-				              .id             = id,
-				              .clean          = all_clean ? ALL_PAGE_BITS : page_bits};
+				const uint32_t way = page_set->next_way;
+				page_set->next_way = static_cast<uint8_t>(way ^ 1u);
+				page_set->ways[way] = {.page           = page,
+				                       .buffer_epoch   = m_buffer_set_epoch,
+				                       .cpu_epoch      = cpu_epoch,
+				                       .buffer_address = buffer.CpuAddress(),
+				                       .id             = id,
+				                       .clean          = all_clean ? ALL_PAGE_BITS : page_bits};
 			}
-		} else if (memo != nullptr) {
-			*memo = {.vaddr        = vaddr,
-			         .size         = size,
-			         .buffer_epoch = m_buffer_set_epoch,
-			         .cpu_epoch    = cpu_epoch,
-			         .offset       = buffer.Offset(vaddr),
-			         .id           = id};
+		} else if (memo_set != nullptr) {
+			uint32_t way = memo_set->next_way;
+			for (uint32_t w = 0; w < 2u; ++w) {
+				if (memo_set->ways[w].vaddr == vaddr && memo_set->ways[w].size == size) {
+					way = w;
+					break;
+				}
+			}
+			if (way == memo_set->next_way) {
+				memo_set->next_way = static_cast<uint8_t>(way ^ 1u);
+			}
+			memo_set->ways[way] = {.vaddr        = vaddr,
+			                       .size         = size,
+			                       .buffer_epoch = m_buffer_set_epoch,
+			                       .cpu_epoch    = cpu_epoch,
+			                       .offset       = buffer.Offset(vaddr),
+			                       .id           = id};
 		}
 	};
 
@@ -1228,6 +1383,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		const uint64_t end = vaddr + size;
 		if (buffer.synced_epoch == m_sync_epoch) {
 			if (vaddr >= buffer.synced_vaddr && end <= buffer.synced_end) {
+				if (g_cache_stats_enabled) ++g_obtain_stats.synced_hit;
 				record_read_memo();
 				return {&buffer, buffer.Offset(vaddr)};
 			}
@@ -1262,9 +1418,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		auto& entry = m_synced_ranges[hash];
 		if (entry.epoch == m_sync_epoch && entry.id == id && vaddr >= entry.vaddr &&
 		    end <= entry.end) {
+			if (g_cache_stats_enabled) ++g_obtain_stats.synced_hit;
 			record_read_memo();
 			return {&buffer, buffer.Offset(vaddr)};
 		}
+		if (g_cache_stats_enabled) ++g_obtain_stats.sync_call;
 		(void)SynchronizeBuffer(buffer, vaddr, size, false, false);
 		entry = {id, vaddr, end, m_sync_epoch};
 		if (buffer.synced_epoch != m_sync_epoch || size > buffer.synced_end - buffer.synced_vaddr) {
@@ -1275,6 +1433,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		record_read_memo();
 		return {&buffer, buffer.Offset(vaddr)};
 	}
+	if (g_cache_stats_enabled) ++g_obtain_stats.sync_call;
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
 		InvalidateReadOnlySyncCache();

@@ -1347,7 +1347,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 				block_alias = true;
 			}
 		}
-		desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size(), result);
+		bool direct_hit = static_cast<bool>(result);
 
 		int32_t view_mip   = -1;
 		int32_t view_layer = -1;
@@ -1396,10 +1396,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			                         Prospero::RemapTextureFormat(desc.info.guest_format) !=
 			                             desc.info.guest_format;
 			if (needs_color || (exact_format && resolved.info.pixel_format != desc.info.pixel_format)) {
-				result = {};
+				result     = {};
+				direct_hit = false;
 			} else if (resolved.info.resources < desc.info.resources) {
 				FreeImage(result);
-				result = {};
+				result     = {};
+				direct_hit = false;
 			}
 		}
 		if (!result) {
@@ -1423,6 +1425,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			result                = image.depth_id;
 			desc.view_info.format = m_slot_images[result].backing.format;
 		}
+		const bool cacheable = (direct_hit && !block_alias) || (!direct_hit && candidates.size() == 0);
+		desc.stamp           = m_resolve_cache.Stamp(desc.info, cacheable, result);
 		image.tick_accessed_last = m_gc_tick;
 		TouchImage(image);
 	}

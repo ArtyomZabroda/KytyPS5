@@ -32,6 +32,9 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <fmt/format.h>
 #include <limits>
 #include <span>
@@ -43,6 +46,63 @@ namespace Libs::Graphics {
 namespace {
 
 using BindingKind = ShaderRecompiler::IR::DescriptorBindingKind;
+
+const bool g_tex_cache_stats_enabled = [] {
+	const char* v = std::getenv("KYTY_CACHE_STATS");
+	return v != nullptr && v[0] != '\0' && v[0] != '0';
+}();
+
+struct TexResolveStats {
+	uint64_t total                 = 0;
+	uint64_t same_slot_hit         = 0;
+	uint64_t cache_hit             = 0;
+	uint64_t miss_total            = 0;
+	uint64_t miss_epoch_diff       = 0;
+	uint64_t miss_clear_keys       = 0;
+	uint64_t miss_uncacheable      = 0;
+	uint64_t miss_tag_or_evict     = 0;
+	uint64_t first_resolve_epoch   = 0;
+	bool     have_first_epoch      = false;
+	std::chrono::steady_clock::time_point window_start = std::chrono::steady_clock::now();
+};
+
+TexResolveStats g_tex_resolve_stats;
+
+void MaybeReportTexResolveStats(uint64_t resolve_epoch) {
+	auto& s = g_tex_resolve_stats;
+	if (!s.have_first_epoch) {
+		s.first_resolve_epoch = resolve_epoch;
+		s.have_first_epoch    = true;
+	}
+	if ((s.total & 4095u) != 0) {
+		return;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	const auto elapsed_ms =
+	    std::chrono::duration_cast<std::chrono::milliseconds>(now - s.window_start).count();
+	if (elapsed_ms < 5000) {
+		return;
+	}
+	const double pct = s.total > 0 ? 100.0 / static_cast<double>(s.total) : 0.0;
+	std::printf(
+	    "[CacheStats:TexResolve] %.1fs total=%llu same_slot=%.1f%%(%llu) "
+	    "cache_hit=%.1f%%(%llu) miss=%.1f%%(%llu) "
+	    "miss_why{epoch_diff=%llu clear_keys=%llu tag_evict=%llu uncacheable=%llu} "
+	    "resolve_epoch=+%llu\n",
+	    static_cast<double>(elapsed_ms) / 1000.0, static_cast<unsigned long long>(s.total),
+	    static_cast<double>(s.same_slot_hit) * pct,
+	    static_cast<unsigned long long>(s.same_slot_hit),
+	    static_cast<double>(s.cache_hit) * pct, static_cast<unsigned long long>(s.cache_hit),
+	    static_cast<double>(s.miss_total) * pct, static_cast<unsigned long long>(s.miss_total),
+	    static_cast<unsigned long long>(s.miss_epoch_diff),
+	    static_cast<unsigned long long>(s.miss_clear_keys),
+	    static_cast<unsigned long long>(s.miss_tag_or_evict),
+	    static_cast<unsigned long long>(s.miss_uncacheable),
+	    static_cast<unsigned long long>(resolve_epoch - s.first_resolve_epoch));
+	std::fflush(stdout);
+	s              = {};
+	s.window_start = now;
+}
 
 } // namespace
 
@@ -802,6 +862,10 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		}
 		auto&       source = prepared.image_sources[i];
 		const auto& value  = snapshot.images[i];
+		if (g_tex_cache_stats_enabled) {
+			++g_tex_resolve_stats.total;
+			MaybeReportTexResolveStats(resolve_cache.Epoch());
+		}
 		// ResolveTexture counts mip stats.
 		if (m_lod_stats || source.module != runtime.module->id || source.value != value ||
 		    !resolve_cache.Reuse(image.image_id, image.desc.stamp)) {
@@ -813,24 +877,30 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				const uint32_t set_idx   = TextureResolveSetIndex(flags, mip_count, value);
 				auto&          set       = m_texture_resolve_cache[set_idx];
 				const size_t   cmp_bytes = static_cast<size_t>(value.dword_count) * sizeof(uint32_t);
+				bool           tag_matched_stale = false;
+				bool           stale_epoch_diff  = false;
 				for (uint32_t way = 0; way < TEXTURE_RESOLVE_CACHE_WAYS; ++way) {
 					const auto& entry = set.ways[way];
 					if (entry.image_id && entry.resource_flags == flags &&
 					    entry.mip_count == mip_count && entry.dword_count == value.dword_count &&
-					    std::memcmp(entry.dwords.data(), value.dwords.data(), cmp_bytes) == 0 &&
-					    resolve_cache.Reuse(entry.image_id, entry.desc.stamp)) {
-						source                   = {value, runtime.module->id};
-						image.image_id           = entry.image_id;
-						image.image_view         = entry.image_view;
-						image.desc               = entry.desc;
-						image.layout             = entry.layout;
-						image.mip_views.clear();
-						image.view_resolve_epoch = entry.view_resolve_epoch;
-						image.view_tex_inv_epoch = entry.view_tex_inv_epoch;
-						image.view_draw_window   = entry.view_draw_window;
-						image.resolve_cache_slot = static_cast<uint16_t>((set_idx << 1u) | way);
-						hit                      = true;
-						break;
+					    std::memcmp(entry.dwords.data(), value.dwords.data(), cmp_bytes) == 0) {
+						if (resolve_cache.Reuse(entry.image_id, entry.desc.stamp)) {
+							if (g_tex_cache_stats_enabled) ++g_tex_resolve_stats.cache_hit;
+							source                   = {value, runtime.module->id};
+							image.image_id           = entry.image_id;
+							image.image_view         = entry.image_view;
+							image.desc               = entry.desc;
+							image.layout             = entry.layout;
+							image.mip_views.clear();
+							image.view_resolve_epoch = entry.view_resolve_epoch;
+							image.view_tex_inv_epoch = entry.view_tex_inv_epoch;
+							image.view_draw_window   = entry.view_draw_window;
+							image.resolve_cache_slot = static_cast<uint16_t>((set_idx << 1u) | way);
+							hit                      = true;
+							break;
+						}
+						tag_matched_stale = true;
+						stale_epoch_diff  = (entry.desc.stamp.epoch != resolve_cache.Epoch());
 					}
 				}
 				if (!hit) {
@@ -840,6 +910,17 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 					binding.mip_views.clear();
 					image                    = std::move(binding);
 					image.resolve_cache_slot = UINT16_MAX;
+					if (g_tex_cache_stats_enabled) {
+						++g_tex_resolve_stats.miss_total;
+						if (image.desc.stamp.epoch == 0) {
+							++g_tex_resolve_stats.miss_uncacheable;
+						} else if (tag_matched_stale) {
+							if (stale_epoch_diff) ++g_tex_resolve_stats.miss_epoch_diff;
+							else ++g_tex_resolve_stats.miss_clear_keys;
+						} else {
+							++g_tex_resolve_stats.miss_tag_or_evict;
+						}
+					}
 					if (image.image_id && image.desc.stamp.epoch != 0) {
 						const uint32_t way   = set.next_way;
 						set.next_way         = static_cast<uint8_t>(way ^ 1u);
@@ -865,7 +946,10 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				binding.mip_views.clear();
 				image                    = std::move(binding);
 				image.resolve_cache_slot = UINT16_MAX;
+				if (g_tex_cache_stats_enabled) ++g_tex_resolve_stats.miss_total;
 			}
+		} else if (g_tex_cache_stats_enabled) {
+			++g_tex_resolve_stats.same_slot_hit;
 		}
 		BindImage(image.image_id, image.desc.type == TextureCache::BindingType::Storage);
 	}
