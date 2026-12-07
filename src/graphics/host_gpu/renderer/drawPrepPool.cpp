@@ -117,6 +117,45 @@ void DrawPrepWorkerPool::ServiceFaultRequests() {
 	}
 }
 
+void DrawPrepWorkerPool::ConfigurePipeline(size_t ring_size, PipelineItemFn fn, void* ctx) {
+	m_pipe_ring_size = ring_size;
+	m_pipe_fn        = fn;
+	m_pipe_ctx       = ctx;
+}
+
+void DrawPrepWorkerPool::PublishPipelineItem(uint64_t new_produce_idx) {
+	m_pipe_produce_idx.store(new_produce_idx, std::memory_order_release);
+	if (m_sleeping_workers.load(std::memory_order_seq_cst) != 0) {
+		{
+			std::lock_guard lock(m_mutex);
+		}
+		m_cv.notify_one();
+	}
+}
+
+bool DrawPrepWorkerPool::TryClaimPipelineItem(uint64_t expected_idx) {
+	uint64_t expected = expected_idx;
+	return m_pipe_claim_idx.compare_exchange_strong(
+	    expected, expected_idx + 1, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+void DrawPrepWorkerPool::WaitPipelineIdle() {
+	while (m_pipe_in_flight.load(std::memory_order_acquire) != 0) {
+		if (m_has_fault_requests.load(std::memory_order_acquire)) {
+			ServiceFaultRequests();
+		} else {
+			CpuPause();
+		}
+	}
+	ServiceFaultRequests();
+}
+
+void DrawPrepWorkerPool::PollFaultRequests() {
+	if (m_has_fault_requests.load(std::memory_order_acquire)) {
+		ServiceFaultRequests();
+	}
+}
+
 void DrawPrepWorkerPool::DrainWork(size_t worker_idx) {
 	const size_t total = m_count;
 	TaskFn const fn    = m_task_fn;
@@ -144,6 +183,11 @@ void DrawPrepWorkerPool::WorkerLoop(std::stop_token stop, size_t worker_idx) {
 	uint64_t seen_generation = 0;
 	for (;;) {
 		bool got_work = false;
+		auto has_work = [&] {
+			return m_generation.load(std::memory_order_acquire) != seen_generation ||
+			       m_pipe_claim_idx.load(std::memory_order_acquire) <
+			           m_pipe_produce_idx.load(std::memory_order_acquire);
+		};
 		if (Common::Thread::ShouldGpuPoolSpin()) {
 			const auto spin_start = std::chrono::steady_clock::now();
 			for (;;) {
@@ -151,7 +195,7 @@ void DrawPrepWorkerPool::WorkerLoop(std::stop_token stop, size_t worker_idx) {
 					if (m_stopping.load(std::memory_order_acquire) || stop.stop_requested()) {
 						return;
 					}
-					if (m_generation.load(std::memory_order_acquire) != seen_generation) {
+					if (has_work()) {
 						got_work = true;
 						break;
 					}
@@ -167,9 +211,9 @@ void DrawPrepWorkerPool::WorkerLoop(std::stop_token stop, size_t worker_idx) {
 		if (!got_work) {
 			std::unique_lock lock(m_mutex);
 			m_sleeping_workers.fetch_add(1, std::memory_order_seq_cst);
-			m_cv.wait(lock, [this, &stop, seen_generation] {
+			m_cv.wait(lock, [this, &stop, &has_work] {
 				return m_stopping.load(std::memory_order_acquire) || stop.stop_requested() ||
-				       m_generation.load(std::memory_order_acquire) != seen_generation;
+				       has_work();
 			});
 			m_sleeping_workers.fetch_sub(1, std::memory_order_relaxed);
 		}
@@ -177,10 +221,28 @@ void DrawPrepWorkerPool::WorkerLoop(std::stop_token stop, size_t worker_idx) {
 		if (m_stopping.load(std::memory_order_acquire) || stop.stop_requested()) {
 			return;
 		}
-		seen_generation = m_generation.load(std::memory_order_acquire);
 
-		DrainWork(worker_idx);
-		m_active_workers.fetch_sub(1, std::memory_order_release);
+		if (m_pipe_claim_idx.load(std::memory_order_acquire) <
+		    m_pipe_produce_idx.load(std::memory_order_acquire)) {
+			m_pipe_in_flight.fetch_add(1, std::memory_order_acq_rel);
+			for (;;) {
+				uint64_t idx = m_pipe_claim_idx.load(std::memory_order_acquire);
+				if (idx >= m_pipe_produce_idx.load(std::memory_order_acquire)) {
+					break;
+				}
+				if (m_pipe_claim_idx.compare_exchange_weak(idx, idx + 1, std::memory_order_acq_rel,
+				                                           std::memory_order_acquire)) {
+					m_pipe_fn(m_pipe_ctx, worker_idx, idx & (m_pipe_ring_size - 1));
+				}
+			}
+			m_pipe_in_flight.fetch_sub(1, std::memory_order_release);
+		}
+
+		if (m_generation.load(std::memory_order_acquire) != seen_generation) {
+			seen_generation = m_generation.load(std::memory_order_acquire);
+			DrainWork(worker_idx);
+			m_active_workers.fetch_sub(1, std::memory_order_release);
+		}
 	}
 }
 

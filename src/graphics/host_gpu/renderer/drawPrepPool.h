@@ -28,6 +28,13 @@ public:
 	[[nodiscard]] static bool IsWorkerThread() noexcept;
 	static bool               TryRunOnGpuThread(Common::UniqueFunction<void>&& fn);
 
+	using PipelineItemFn = void (*)(void* ctx, size_t worker_idx, size_t slot_idx);
+	void ConfigurePipeline(size_t ring_size, PipelineItemFn fn, void* ctx);
+	void PublishPipelineItem(uint64_t new_produce_idx);
+	bool TryClaimPipelineItem(uint64_t expected_idx);
+	void WaitPipelineIdle();
+	void PollFaultRequests();
+
 	// Invokes `fn(worker_idx, item_idx)` for `item_idx` in [0, count).
 	// Calling thread participates with `worker_idx == WorkerCount()`.
 	template <typename Fn>
@@ -71,6 +78,13 @@ private:
 	size_t              m_count    = 0;
 	std::atomic<size_t> m_next_index {0};
 	std::atomic<size_t> m_active_workers {0};
+
+	PipelineItemFn        m_pipe_fn        = nullptr;
+	void*                 m_pipe_ctx       = nullptr;
+	size_t                m_pipe_ring_size = 0;
+	std::atomic<uint64_t> m_pipe_produce_idx {0};
+	std::atomic<uint64_t> m_pipe_claim_idx {0};
+	std::atomic<size_t>   m_pipe_in_flight {0};
 
 	std::mutex                 m_fault_mutex;
 	std::condition_variable    m_fault_cv;

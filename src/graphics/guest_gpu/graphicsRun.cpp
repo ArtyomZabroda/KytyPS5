@@ -708,7 +708,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	const bool debug_dump = graphics_debug_dump_enabled();
 	while (!execution.m_buffer_stack.empty()) {
 		if (g_gpu_state != nullptr) {
-			if (m_draw_batch_count > 0 && g_gpu_state->HasPendingCommands()) {
+			if (m_pipe_produce_idx > m_pipe_consume_idx && g_gpu_state->HasPendingCommands()) {
 				FlushDrawBatch();
 			}
 			g_gpu_state->ProcessCommands();
@@ -764,7 +764,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			EXIT("unknown op\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32 "\n", offset, packet_header);
 		}
 
-		if (m_draw_batch_count > 0 && (!g_cp_op_keeps_draw_window[opcode] || !g_cp_op_batch_safe[opcode])) {
+		if (m_pipe_produce_idx > m_pipe_consume_idx &&
+		    (!g_cp_op_keeps_draw_window[opcode] || !g_cp_op_batch_safe[opcode])) {
 			FlushDrawBatch();
 		}
 		if (!g_cp_op_keeps_draw_window[opcode]) {
@@ -886,41 +887,73 @@ void CommandProcessor::CountDraw() {
 	m_draws++;
 }
 
-void CommandProcessor::FlushDrawBatch() {
-	if (m_draw_batch_count == 0) {
-		return;
-	}
-	const size_t count = m_draw_batch_count;
-	m_draw_batch_count = 0;
-
-	auto& pool = m_renderer.GetDrawPrepPool();
-	if (count >= MIN_PARALLEL_BATCH && pool.WorkerCount() > 0) {
-		auto& pipeline_cache = m_renderer.GetPipelineCache();
+void CommandProcessor::EnsurePipelineRing() {
+	if (!m_pipe_configured) {
+		auto& pool = m_renderer.GetDrawPrepPool();
+		m_draw_batch_ring = std::make_unique<DrawBatchItem[]>(MAX_DRAW_BATCH);
 		if (m_worker_scratch.size() < pool.WorkerCount() + 1) {
 			m_worker_scratch.resize(pool.WorkerCount() + 1);
 		}
-		pool.ParallelFor(count, [&](size_t worker_idx, size_t i) {
-			auto& item    = m_draw_batch_storage[i];
-			item.state    = DrawRenderState {};
-			item.prepared = pipeline_cache.TryPrepareGraphicsProgramsReadOnly(
-			    item.ctx, item.ucfg, item.sh_ctx, item.state, item.vs_resources, item.ps_resources,
-			    m_worker_scratch[worker_idx]);
-		});
-		pipeline_cache.InvalidateLastStageCaches();
+		pool.ConfigurePipeline(
+		    MAX_DRAW_BATCH,
+		    +[](void* ctx, size_t worker_idx, size_t slot_idx) {
+			    static_cast<CommandProcessor*>(ctx)->PrepareBatchItem(worker_idx, slot_idx);
+		    },
+		    this);
+		m_pipe_configured = true;
 	}
+}
 
-	auto& cmd      = CurrentBuffer();
-	auto& executor = m_renderer.GetRenderExecutor();
-	for (size_t i = 0; i < count; ++i) {
-		auto& item = m_draw_batch_storage[i];
-		cmd.Bind(item.ctx, item.ucfg, item.sh_ctx);
-		CountDraw();
-		if (item.is_auto) {
-			executor.DrawAuto(cmd, item.auto_args, item.prepared ? &item.state : nullptr);
+void CommandProcessor::PrepareBatchItem(size_t worker_idx, size_t slot_idx) {
+	auto& item    = m_draw_batch_ring[slot_idx];
+	item.state    = DrawRenderState {};
+	item.prepared = m_renderer.GetPipelineCache().TryPrepareGraphicsProgramsReadOnly(
+	    item.ctx, item.ucfg, item.sh_ctx, item.state, item.vs_resources, item.ps_resources,
+	    m_worker_scratch[worker_idx]);
+	item.ready.store(true, std::memory_order_release);
+}
+
+void CommandProcessor::ConsumeOnePreparedDraw(CommandBuffer& cmd, RenderExecutor& executor) {
+	auto&          pool = m_renderer.GetDrawPrepPool();
+	const uint64_t idx  = m_pipe_consume_idx++;
+	const size_t   slot = static_cast<size_t>(idx & (MAX_DRAW_BATCH - 1));
+	auto&          item = m_draw_batch_ring[slot];
+	if (!item.ready.load(std::memory_order_acquire)) {
+		if (pool.TryClaimPipelineItem(idx)) {
+			PrepareBatchItem(pool.WorkerCount(), slot);
 		} else {
-			executor.DrawIndex(cmd, item.args, item.prepared ? &item.state : nullptr);
+			while (!item.ready.load(std::memory_order_acquire)) {
+				pool.PollFaultRequests();
+#if defined(__x86_64__) || defined(_M_X64)
+				__builtin_ia32_pause();
+#endif
+			}
 		}
 	}
+	if (!item.prepared) {
+		pool.WaitPipelineIdle();
+	}
+	cmd.Bind(item.ctx, item.ucfg, item.sh_ctx);
+	CountDraw();
+	if (item.is_auto) {
+		executor.DrawAuto(cmd, item.auto_args, item.prepared ? &item.state : nullptr);
+	} else {
+		executor.DrawIndex(cmd, item.args, item.prepared ? &item.state : nullptr);
+	}
+	item.ready.store(false, std::memory_order_relaxed);
+}
+
+void CommandProcessor::FlushDrawBatch() {
+	if (m_pipe_consume_idx >= m_pipe_produce_idx) {
+		return;
+	}
+	auto& cmd      = CurrentBuffer();
+	auto& executor = m_renderer.GetRenderExecutor();
+	while (m_pipe_consume_idx < m_pipe_produce_idx) {
+		ConsumeOnePreparedDraw(cmd, executor);
+	}
+	m_renderer.GetDrawPrepPool().WaitPipelineIdle();
+	m_renderer.GetPipelineCache().InvalidateLastStageCaches();
 	cmd.Bind(m_ctx, m_ucfg, m_sh_ctx);
 }
 
@@ -929,8 +962,9 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 	if (args.instance_count == 0) {
 		args.instance_count = NumInstances();
 	}
+	auto&      pool      = m_renderer.GetDrawPrepPool();
 	const bool can_batch =
-	    !IsAsyncComputeQueue() && m_renderer.GetDrawPrepPool().WorkerCount() > 0 &&
+	    !IsAsyncComputeQueue() && pool.WorkerCount() > 0 &&
 	    &CurrentBuffer().GetRegisters() == &m_ctx && args.indirect.address == 0 &&
 	    args.index_count > 0 && args.instance_count > 0 &&
 	    static_cast<Prospero::IndexType>(args.index_type_and_size) != Prospero::IndexType::kIndex8 &&
@@ -941,25 +975,36 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 		m_renderer.GetRenderExecutor().DrawIndex(CurrentBuffer(), args);
 		return;
 	}
-	if (m_draw_batch_count > 0 && m_ctx.RtGen() != m_draw_batch_rt_gen) {
+	EnsurePipelineRing();
+	if (m_pipe_produce_idx > m_pipe_consume_idx && m_ctx.RtGen() != m_draw_batch_rt_gen) {
 		FlushDrawBatch();
 	}
-	if (m_draw_batch_count == 0) {
+	if (m_pipe_produce_idx - m_pipe_consume_idx >= MAX_DRAW_BATCH) {
+		ConsumeOnePreparedDraw(CurrentBuffer(), m_renderer.GetRenderExecutor());
+	}
+	if (m_pipe_produce_idx == m_pipe_consume_idx) {
 		m_draw_batch_rt_gen = m_ctx.RtGen();
 	}
-	if (m_draw_batch_storage.size() < MAX_DRAW_BATCH) {
-		m_draw_batch_storage.resize(MAX_DRAW_BATCH);
-	}
-	auto& item    = m_draw_batch_storage[m_draw_batch_count++];
-	item.args     = args;
-	item.is_auto  = false;
-	item.ctx      = m_ctx;
-	item.ucfg     = m_ucfg;
-	item.sh_ctx   = m_sh_ctx;
-	item.prepared = false;
+	const size_t slot = static_cast<size_t>(m_pipe_produce_idx & (MAX_DRAW_BATCH - 1));
+	auto&        item = m_draw_batch_ring[slot];
+	item.args         = args;
+	item.is_auto      = false;
+	item.ctx          = m_ctx;
+	item.ucfg         = m_ucfg;
+	item.sh_ctx       = m_sh_ctx;
+	item.prepared     = false;
+	item.ready.store(false, std::memory_order_relaxed);
+	++m_pipe_produce_idx;
+	pool.PublishPipelineItem(m_pipe_produce_idx);
 
-	if (m_draw_batch_count == MAX_DRAW_BATCH ||
-	    (m_flush_draws > 0 && m_draws + m_draw_batch_count >= m_flush_draws)) {
+	const size_t queued = static_cast<size_t>(m_pipe_produce_idx - m_pipe_consume_idx);
+	if (queued >= 32 &&
+	    m_draw_batch_ring[static_cast<size_t>(m_pipe_consume_idx & (MAX_DRAW_BATCH - 1))]
+	        .ready.load(std::memory_order_acquire)) {
+		ConsumeOnePreparedDraw(CurrentBuffer(), m_renderer.GetRenderExecutor());
+	}
+	if (m_flush_draws > 0 &&
+	    m_draws + static_cast<size_t>(m_pipe_produce_idx - m_pipe_consume_idx) >= m_flush_draws) {
 		FlushDrawBatch();
 	}
 }
@@ -1114,8 +1159,9 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 	if (args.instance_count == 0) {
 		args.instance_count = NumInstances();
 	}
+	auto&      pool      = m_renderer.GetDrawPrepPool();
 	const bool can_batch =
-	    !IsAsyncComputeQueue() && m_renderer.GetDrawPrepPool().WorkerCount() > 0 &&
+	    !IsAsyncComputeQueue() && pool.WorkerCount() > 0 &&
 	    &CurrentBuffer().GetRegisters() == &m_ctx && args.indirect.address == 0 &&
 	    args.vertex_count > 0 && args.instance_count > 0 && !graphics_debug_dump_enabled();
 	if (!can_batch) {
@@ -1124,25 +1170,36 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 		m_renderer.GetRenderExecutor().DrawAuto(CurrentBuffer(), args);
 		return;
 	}
-	if (m_draw_batch_count > 0 && m_ctx.RtGen() != m_draw_batch_rt_gen) {
+	EnsurePipelineRing();
+	if (m_pipe_produce_idx > m_pipe_consume_idx && m_ctx.RtGen() != m_draw_batch_rt_gen) {
 		FlushDrawBatch();
 	}
-	if (m_draw_batch_count == 0) {
+	if (m_pipe_produce_idx - m_pipe_consume_idx >= MAX_DRAW_BATCH) {
+		ConsumeOnePreparedDraw(CurrentBuffer(), m_renderer.GetRenderExecutor());
+	}
+	if (m_pipe_produce_idx == m_pipe_consume_idx) {
 		m_draw_batch_rt_gen = m_ctx.RtGen();
 	}
-	if (m_draw_batch_storage.size() < MAX_DRAW_BATCH) {
-		m_draw_batch_storage.resize(MAX_DRAW_BATCH);
-	}
-	auto& item     = m_draw_batch_storage[m_draw_batch_count++];
-	item.auto_args = args;
-	item.is_auto   = true;
-	item.ctx       = m_ctx;
-	item.ucfg      = m_ucfg;
-	item.sh_ctx    = m_sh_ctx;
-	item.prepared  = false;
+	const size_t slot = static_cast<size_t>(m_pipe_produce_idx & (MAX_DRAW_BATCH - 1));
+	auto&        item = m_draw_batch_ring[slot];
+	item.auto_args    = args;
+	item.is_auto      = true;
+	item.ctx          = m_ctx;
+	item.ucfg         = m_ucfg;
+	item.sh_ctx       = m_sh_ctx;
+	item.prepared     = false;
+	item.ready.store(false, std::memory_order_relaxed);
+	++m_pipe_produce_idx;
+	pool.PublishPipelineItem(m_pipe_produce_idx);
 
-	if (m_draw_batch_count == MAX_DRAW_BATCH ||
-	    (m_flush_draws > 0 && m_draws + m_draw_batch_count >= m_flush_draws)) {
+	const size_t queued = static_cast<size_t>(m_pipe_produce_idx - m_pipe_consume_idx);
+	if (queued >= 32 &&
+	    m_draw_batch_ring[static_cast<size_t>(m_pipe_consume_idx & (MAX_DRAW_BATCH - 1))]
+	        .ready.load(std::memory_order_acquire)) {
+		ConsumeOnePreparedDraw(CurrentBuffer(), m_renderer.GetRenderExecutor());
+	}
+	if (m_flush_draws > 0 &&
+	    m_draws + static_cast<size_t>(m_pipe_produce_idx - m_pipe_consume_idx) >= m_flush_draws) {
 		FlushDrawBatch();
 	}
 }

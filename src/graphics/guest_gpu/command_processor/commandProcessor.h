@@ -8,7 +8,9 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -121,6 +123,9 @@ private:
 	void ProcessPm4(Pm4Execution& execution);
 	void SuspendPm4();
 	void FlushDrawBatch();
+	void EnsurePipelineRing();
+	void PrepareBatchItem(size_t worker_idx, size_t slot_idx);
+	void ConsumeOnePreparedDraw(CommandBuffer& cmd, RenderExecutor& executor);
 	void                CountDraw();
 	uint32_t            NumInstances();
 	const void*         IndexAddress(uint32_t first_index) const;
@@ -148,8 +153,7 @@ private:
 	uint64_t       m_synthetic_occlusion_counter = 0;
 	bool           m_predicate_skip              = false;
 
-	static constexpr size_t MAX_DRAW_BATCH     = 32;
-	static constexpr size_t MIN_PARALLEL_BATCH = 8;
+	static constexpr size_t MAX_DRAW_BATCH = 64;
 	struct alignas(64) DrawBatchItem {
 		DrawIndexArgs                          args {};
 		DrawAutoArgs                           auto_args {};
@@ -161,9 +165,12 @@ private:
 		ShaderRecompiler::IR::ResourceSnapshot ps_resources;
 		bool                                   is_auto  = false;
 		bool                                   prepared = false;
+		std::atomic<bool>                      ready {false};
 	};
-	std::vector<DrawBatchItem>                  m_draw_batch_storage;
-	size_t                                      m_draw_batch_count  = 0;
+	std::unique_ptr<DrawBatchItem[]>            m_draw_batch_ring;
+	uint64_t                                    m_pipe_produce_idx  = 0;
+	uint64_t                                    m_pipe_consume_idx  = 0;
+	bool                                        m_pipe_configured   = false;
 	uint64_t                                    m_draw_batch_rt_gen = 0;
 	std::vector<PipelineCache::ReadOnlyScratch> m_worker_scratch;
 };
