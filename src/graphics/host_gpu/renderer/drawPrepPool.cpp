@@ -15,7 +15,22 @@ namespace Libs::Graphics {
 
 namespace {
 
-constexpr size_t kChunkSize = 2;
+constexpr size_t  kChunkSize             = 2;
+constexpr int64_t kDefaultMaxSpinUs      = 64;
+constexpr int64_t kMinAdaptiveSpinUs     = 16;
+constexpr int64_t kInitialAdaptiveSpinUs = 24;
+constexpr int64_t kIdleGraceSpinCapUs    = 24;
+
+int64_t ResolveMaxSpinUs() {
+	if (const char* env = std::getenv("KYTY_DRAW_PREP_SPIN_US"); env != nullptr) {
+		char*      end = nullptr;
+		const long val = std::strtol(env, &end, 10);
+		if (end != env) {
+			return std::clamp<int64_t>(val, 0, 250);
+		}
+	}
+	return kDefaultMaxSpinUs;
+}
 
 size_t ResolveWorkerCount() {
 	if (const char* env = std::getenv("KYTY_DRAW_PREP_WORKERS"); env != nullptr) {
@@ -124,6 +139,7 @@ void DrawPrepWorkerPool::ConfigurePipeline(size_t ring_size, PipelineItemFn fn, 
 }
 
 void DrawPrepWorkerPool::PublishPipelineItem(uint64_t new_produce_idx) {
+	m_pipe_active.store(true, std::memory_order_relaxed);
 	m_pipe_produce_idx.store(new_produce_idx, std::memory_order_seq_cst);
 	if (m_sleeping_workers.load(std::memory_order_seq_cst) != 0) {
 		{
@@ -152,6 +168,7 @@ bool DrawPrepWorkerPool::TryClaimAnyPipelineItem(uint64_t& claimed_idx) {
 }
 
 void DrawPrepWorkerPool::WaitPipelineIdle() {
+	m_pipe_active.store(false, std::memory_order_release);
 	while (m_pipe_in_flight.load(std::memory_order_acquire) != 0) {
 		if (m_has_fault_requests.load(std::memory_order_acquire)) {
 			ServiceFaultRequests();
@@ -192,30 +209,49 @@ void DrawPrepWorkerPool::WorkerLoop(std::stop_token stop, size_t worker_idx) {
 	Common::Thread::ScopedHostThreadRole role(Common::Thread::HostThreadRole::GpuPoolWorker);
 	ScopedCurrentPool                     pool_scope(this);
 
-	uint64_t seen_generation = 0;
+	const int64_t max_spin_us      = ResolveMaxSpinUs();
+	int64_t       adaptive_spin_us = std::min<int64_t>(max_spin_us, kInitialAdaptiveSpinUs);
+	uint64_t      seen_generation  = 0;
 	for (;;) {
-		bool got_work = false;
 		auto has_work = [&] {
 			return m_generation.load(std::memory_order_acquire) != seen_generation ||
 			       m_pipe_claim_idx.load(std::memory_order_acquire) <
 			           m_pipe_produce_idx.load(std::memory_order_acquire);
 		};
-		if (Common::Thread::ShouldGpuPoolSpin()) {
-			const auto spin_start = std::chrono::steady_clock::now();
-			for (;;) {
-				for (int spin = 0; spin < 128; ++spin) {
-					if (m_stopping.load(std::memory_order_acquire) || stop.stop_requested()) {
-						return;
+		bool got_work = has_work();
+		if (!got_work && max_spin_us > 0 && Common::Thread::ShouldGpuPoolSpin()) {
+			const bool    pipe_active = m_pipe_active.load(std::memory_order_acquire);
+			const int64_t budget_us =
+			    pipe_active ? adaptive_spin_us
+			                : std::min<int64_t>(adaptive_spin_us, kIdleGraceSpinCapUs);
+			if (budget_us > 0) {
+				const auto spin_start = std::chrono::steady_clock::now();
+				const auto budget_ns  = std::chrono::microseconds(budget_us);
+				for (;;) {
+					for (int spin = 0; spin < 64; ++spin) {
+						if (m_stopping.load(std::memory_order_acquire) || stop.stop_requested()) {
+							return;
+						}
+						if (has_work()) {
+							got_work = true;
+							break;
+						}
+						CpuPause();
 					}
-					if (has_work()) {
-						got_work = true;
+					const auto elapsed = std::chrono::steady_clock::now() - spin_start;
+					if (got_work || elapsed >= budget_ns) {
+						const auto elapsed_ns =
+						    std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+						if (elapsed_ns > 0) {
+							Common::Thread::RecordGpuPoolSpinNs(static_cast<uint64_t>(elapsed_ns));
+						}
 						break;
 					}
-					CpuPause();
 				}
-				if (got_work ||
-				    std::chrono::steady_clock::now() - spin_start >= std::chrono::microseconds(250)) {
-					break;
+				if (got_work) {
+					adaptive_spin_us = std::min<int64_t>(max_spin_us, adaptive_spin_us + 8);
+				} else {
+					adaptive_spin_us = std::max<int64_t>(kMinAdaptiveSpinUs, adaptive_spin_us / 2);
 				}
 			}
 		}

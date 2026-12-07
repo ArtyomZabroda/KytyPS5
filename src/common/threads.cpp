@@ -65,6 +65,8 @@ constexpr bool IsGpuWorkerRole(Thread::HostThreadRole role) noexcept {
 	       role == Thread::HostThreadRole::GpuPoolWorker;
 }
 
+std::atomic<uint64_t> g_gpu_pool_spin_ns {0};
+
 } // namespace
 
 std::pair<int, int> Thread::ComputeGpuBudgetBounds(const std::vector<PhysicalCoreInfo>& cores,
@@ -300,6 +302,54 @@ int Thread::AdaptiveGpuBudgetController::Update(double gpu_primary_util,
 	return current_budget;
 }
 
+uint64_t Thread::DominantGuestThreadController::Update(uint64_t top1_tid, double top1_util,
+                                                       double top2_util, double isolated_util,
+                                                       double other_guest_util_cores,
+                                                       bool   can_isolate) {
+	if (!can_isolate) {
+		Reset();
+		return 0;
+	}
+
+	const bool top1_dominant = top1_tid != 0 && top1_util >= 0.80 &&
+	                           other_guest_util_cores >= 0.50 && (top1_util - top2_util) >= 0.15;
+
+	if (top1_dominant && top1_tid != m_isolated_tid) {
+		if (top1_tid == m_candidate_tid) {
+			++m_promote_streak;
+		} else {
+			m_candidate_tid  = top1_tid;
+			m_promote_streak = 1;
+		}
+		if (m_promote_streak >= 2) {
+			m_isolated_tid   = top1_tid;
+			m_candidate_tid  = 0;
+			m_promote_streak = 0;
+			m_release_streak = 0;
+			return m_isolated_tid;
+		}
+	} else {
+		m_candidate_tid  = 0;
+		m_promote_streak = 0;
+	}
+
+	if (m_isolated_tid != 0) {
+		const bool uniform_parallel = top2_util >= 0.78 && (top1_util - top2_util) < 0.10;
+		const bool release_cond =
+		    isolated_util < 0.65 || other_guest_util_cores < 0.25 || uniform_parallel;
+		if (release_cond) {
+			++m_release_streak;
+			if (m_release_streak >= 4) {
+				Reset();
+			}
+		} else {
+			m_release_streak = 0;
+		}
+	}
+
+	return m_isolated_tid;
+}
+
 #ifdef __linux__
 
 namespace {
@@ -460,11 +510,19 @@ public:
 	                      uint64_t guest_mask, int guest_priority, bool register_thread) {
 		std::lock_guard lock(m_mutex);
 		if (register_thread && host_tid != 0) {
-			m_guest_threads.insert_or_assign(
-			    host_tid, GuestEntry {pt, tier, guest_mask, guest_priority});
+			auto it = m_guest_threads.find(host_tid);
+			if (it != m_guest_threads.end()) {
+				it->second.pt             = pt;
+				it->second.tier           = tier;
+				it->second.guest_mask     = guest_mask;
+				it->second.guest_priority = guest_priority;
+			} else {
+				m_guest_threads.emplace(
+				    host_tid, GuestEntry {pt, tier, guest_mask, guest_priority, ReadThreadCpuNs(pt)});
+			}
 		}
 		cpu_set_t cpuset {};
-		if (BuildGuestCpuSetUnlocked(tier, guest_mask, &cpuset)) {
+		if (BuildGuestCpuSetUnlocked(host_tid, tier, guest_mask, &cpuset)) {
 			pthread_setaffinity_np(pt, sizeof(cpuset), &cpuset);
 		}
 		ApplyLowPriorityNice(host_tid, tier, guest_priority);
@@ -476,6 +534,11 @@ public:
 		}
 		std::lock_guard lock(m_mutex);
 		m_guest_threads.erase(host_tid);
+		if (host_tid == m_isolated_guest_tid) {
+			m_isolated_guest_tid = 0;
+			m_dominant_controller.Reset();
+			ReapplyAllUnlocked();
+		}
 	}
 
 	Thread::CoreSchedulerStats GetStats() const {
@@ -525,6 +588,7 @@ private:
 		Thread::GuestThreadTier tier {};
 		uint64_t                guest_mask     = 0;
 		int                     guest_priority = 700;
+		uint64_t                last_cpu_ns    = 0;
 	};
 
 	CoreScheduler() {
@@ -652,44 +716,80 @@ private:
 		}
 	}
 
-	bool BuildGuestCpuSetUnlocked(Thread::GuestThreadTier tier, uint64_t guest_mask,
-	                              cpu_set_t* out) const {
+	bool CanIsolateDominantGuestUnlocked() const noexcept {
+		static const bool disabled = [] {
+			const char* env = std::getenv("KYTY_NO_ISOLATE_MAIN_GUEST");
+			return env != nullptr && env[0] != '\0' && env[0] != '0';
+		}();
+		if (disabled || m_plan.guest_core_indices.size() < 3) {
+			return false;
+		}
+		const auto& iso_core = m_cores[m_plan.guest_core_indices[0]];
+		return iso_core.siblings.size() >= 2;
+	}
+
+	bool BuildGuestCpuSetUnlocked(uint64_t host_tid, Thread::GuestThreadTier tier,
+	                              uint64_t guest_mask, cpu_set_t* out) const {
 		CPU_ZERO(out);
 		if (m_cores.empty()) {
 			return false;
 		}
+		bool ok = false;
 		if (m_plan.guest_core_indices.size() >= 7) {
 			const uint64_t effective = guest_mask & GUEST_CPU_MASK;
 			if (effective == 0 || effective == GUEST_CPU_MASK) {
 				*out = m_guest_all_mask;
+				ok   = true;
+			} else {
+				for (int g = 0; g < GUEST_CPU_COUNT; ++g) {
+					if ((effective & (1ull << g)) == 0) {
+						continue;
+					}
+					const size_t ps5_core = static_cast<size_t>(g / 2);
+					const size_t ps5_sib  = static_cast<size_t>(g % 2);
+					const auto&  host_core = m_cores[m_plan.guest_core_indices[ps5_core]];
+					CPU_SET(host_core.siblings[ps5_sib % host_core.siblings.size()], out);
+				}
+				ok = CPU_COUNT(out) > 0;
+			}
+		} else if (tier == Thread::GuestThreadTier::High) {
+			*out = m_guest_all_mask;
+			ok   = true;
+		} else {
+			const uint64_t effective = guest_mask & GUEST_CPU_MASK;
+			if (effective == GUEST_CORE6_MASK) {
+				*out = m_guest_core6_mask;
+			} else if (effective != 0 && (effective & GUEST_CORE6_MASK) == 0) {
+				*out = m_guest_pool_mask;
+			} else {
+				*out = m_guest_all_mask;
+			}
+			ok = true;
+		}
+		if (!ok) {
+			return false;
+		}
+
+		// When a single guest thread is saturated and clearly dominates the guest domain, isolate
+		// it on sibling 0 of the top guest P-core and keep all other guest threads off that core's
+		// SMT siblings so its single-thread IPC is not throttled by worker threads.
+		if (m_isolated_guest_tid != 0 && CanIsolateDominantGuestUnlocked()) {
+			const auto& iso_core = m_cores[m_plan.guest_core_indices[0]];
+			if (host_tid != 0 && host_tid == m_isolated_guest_tid) {
+				CPU_ZERO(out);
+				CPU_SET(iso_core.siblings[0], out);
 				return true;
 			}
-			for (int g = 0; g < GUEST_CPU_COUNT; ++g) {
-				if ((effective & (1ull << g)) == 0) {
-					continue;
+			cpu_set_t filtered = *out;
+			for (const int sib: iso_core.siblings) {
+				if (sib >= 0 && sib < CPU_SETSIZE) {
+					CPU_CLR(sib, &filtered);
 				}
-				const size_t ps5_core = static_cast<size_t>(g / 2);
-				const size_t ps5_sib  = static_cast<size_t>(g % 2);
-				const auto&  host_core =
-				    m_cores[m_plan.guest_core_indices[ps5_core]];
-				CPU_SET(host_core.siblings[ps5_sib % host_core.siblings.size()], out);
 			}
-			return CPU_COUNT(out) > 0;
+			if (CPU_COUNT(&filtered) > 0) {
+				*out = filtered;
+			}
 		}
-		if (tier == Thread::GuestThreadTier::High) {
-			*out = m_guest_all_mask;
-			return true;
-		}
-		const uint64_t effective = guest_mask & GUEST_CPU_MASK;
-		if (effective == GUEST_CORE6_MASK) {
-			*out = m_guest_core6_mask;
-			return true;
-		}
-		if (effective != 0 && (effective & GUEST_CORE6_MASK) == 0) {
-			*out = m_guest_pool_mask;
-			return true;
-		}
-		*out = m_guest_all_mask;
 		return true;
 	}
 
@@ -714,9 +814,8 @@ private:
 			ApplyHostAffinityUnlocked(entry.pt, entry.role);
 		}
 		for (const auto& [tid, entry]: m_guest_threads) {
-			(void)tid;
 			cpu_set_t cpuset {};
-			if (BuildGuestCpuSetUnlocked(entry.tier, entry.guest_mask, &cpuset)) {
+			if (BuildGuestCpuSetUnlocked(tid, entry.tier, entry.guest_mask, &cpuset)) {
 				pthread_setaffinity_np(entry.pt, sizeof(cpuset), &cpuset);
 			}
 		}
@@ -731,8 +830,9 @@ private:
 			}
 		}
 
-		auto prev_wall    = std::chrono::steady_clock::now();
-		auto prev_proc_ns = ReadProcessCpuNs();
+		auto     prev_wall    = std::chrono::steady_clock::now();
+		auto     prev_proc_ns = ReadProcessCpuNs();
+		uint64_t prev_spin_ns = g_gpu_pool_spin_ns.load(std::memory_order_relaxed);
 		while (true) {
 			std::unique_lock lock(m_mutex);
 			if (m_cv.wait_for(lock, std::chrono::milliseconds(500),
@@ -744,10 +844,13 @@ private:
 			    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 			                              now - prev_wall)
 			                              .count());
-			prev_wall              = now;
+			prev_wall                  = now;
 			const uint64_t cur_proc_ns = ReadProcessCpuNs();
 			const uint64_t proc_delta  = cur_proc_ns > prev_proc_ns ? cur_proc_ns - prev_proc_ns : 0;
 			prev_proc_ns               = cur_proc_ns;
+			const uint64_t cur_spin_ns = g_gpu_pool_spin_ns.load(std::memory_order_relaxed);
+			const uint64_t spin_delta  = cur_spin_ns > prev_spin_ns ? cur_spin_ns - prev_spin_ns : 0;
+			prev_spin_ns               = cur_spin_ns;
 			if (dt_ns == 0 || m_cores.empty()) {
 				continue;
 			}
@@ -775,6 +878,8 @@ private:
 			const uint64_t gpu_delta = primary_delta + worker_delta;
 			const uint64_t guest_delta =
 			    proc_delta > gpu_delta ? proc_delta - gpu_delta : 0;
+			const uint64_t effective_worker_delta =
+			    worker_delta > spin_delta ? worker_delta - spin_delta : 0;
 			const int guest_logical =
 			    std::max(1, static_cast<int>(m_plan.guest_all_cpus.size()));
 			const double guest_util = std::clamp(
@@ -785,7 +890,7 @@ private:
 			const double primary_util = std::clamp(
 			    static_cast<double>(primary_delta) / static_cast<double>(dt_ns), 0.0, 1.0);
 			const double worker_util_cores =
-			    static_cast<double>(worker_delta) / static_cast<double>(dt_ns);
+			    static_cast<double>(effective_worker_delta) / static_cast<double>(dt_ns);
 			m_last_primary_util      = primary_util;
 			m_last_worker_util_cores = worker_util_cores;
 			const int worker_cap =
@@ -795,10 +900,55 @@ private:
 			    primary_util, worker_util_cores, guest_util, worker_cap,
 			    m_plan.gpu_shares_primary_smt, m_current_budget, m_plan.gpu_budget_min,
 			    m_plan.gpu_budget_max);
+			bool need_reapply = false;
 			if (next_budget != m_current_budget) {
 				m_current_budget = next_budget;
 				m_plan = Thread::ComputeCoreAllocationPlan(m_cores, m_current_budget,
 				                                           m_active_gpu_workers);
+				need_reapply = true;
+			}
+
+			// Measure per-guest-thread utilization to universally detect any single-thread
+			// bottleneck (main thread, render thread, etc.) and isolate it on an exclusive P-core.
+			uint64_t top1_tid                = 0;
+			double   top1_util               = 0.0;
+			double   top2_util               = 0.0;
+			double   isolated_util           = 0.0;
+			double   total_guest_thread_util = 0.0;
+			for (auto& [tid, entry]: m_guest_threads) {
+				const uint64_t cur_ns = ReadThreadCpuNs(entry.pt);
+				const uint64_t d      = cur_ns > entry.last_cpu_ns ? cur_ns - entry.last_cpu_ns : 0;
+				entry.last_cpu_ns     = cur_ns;
+				const double util =
+				    std::clamp(static_cast<double>(d) / static_cast<double>(dt_ns), 0.0, 1.0);
+				total_guest_thread_util += util;
+				if (tid == m_isolated_guest_tid) {
+					isolated_util = util;
+				}
+				const uint64_t effective = entry.guest_mask & GUEST_CPU_MASK;
+				const bool     eligible =
+				    entry.tier != Thread::GuestThreadTier::Low && effective != GUEST_CORE6_MASK;
+				if (!eligible) {
+					continue;
+				}
+				if (util > top1_util) {
+					top2_util = top1_util;
+					top1_util = util;
+					top1_tid  = tid;
+				} else if (util > top2_util) {
+					top2_util = util;
+				}
+			}
+			const double other_guest_util = std::max(0.0, total_guest_thread_util - top1_util);
+			const uint64_t next_isolated = m_dominant_controller.Update(
+			    top1_tid, top1_util, top2_util, isolated_util, other_guest_util,
+			    CanIsolateDominantGuestUnlocked());
+			if (next_isolated != m_isolated_guest_tid) {
+				m_isolated_guest_tid = next_isolated;
+				need_reapply         = true;
+			}
+
+			if (need_reapply) {
 				ReapplyAllUnlocked();
 			}
 		}
@@ -826,6 +976,8 @@ private:
 	std::vector<Thread::PhysicalCoreInfo>   m_cores;
 	Thread::CoreAllocationPlan              m_plan;
 	Thread::AdaptiveGpuBudgetController     m_controller;
+	Thread::DominantGuestThreadController   m_dominant_controller;
+	uint64_t                                m_isolated_guest_tid = 0;
 	std::unordered_map<uint64_t, HostEntry> m_host_threads;
 	std::unordered_map<uint64_t, GuestEntry> m_guest_threads;
 };
@@ -1205,8 +1357,9 @@ private:
 			}
 		}
 
-		auto prev_wall    = std::chrono::steady_clock::now();
-		auto prev_proc_ns = ReadProcessCpuNsWin();
+		auto     prev_wall    = std::chrono::steady_clock::now();
+		auto     prev_proc_ns = ReadProcessCpuNsWin();
+		uint64_t prev_spin_ns = g_gpu_pool_spin_ns.load(std::memory_order_relaxed);
 		while (true) {
 			std::unique_lock lock(m_mutex);
 			if (m_cv.wait_for(lock, std::chrono::milliseconds(500),
@@ -1222,6 +1375,9 @@ private:
 			const uint64_t cur_proc_ns = ReadProcessCpuNsWin();
 			const uint64_t proc_delta  = cur_proc_ns > prev_proc_ns ? cur_proc_ns - prev_proc_ns : 0;
 			prev_proc_ns               = cur_proc_ns;
+			const uint64_t cur_spin_ns = g_gpu_pool_spin_ns.load(std::memory_order_relaxed);
+			const uint64_t spin_delta  = cur_spin_ns > prev_spin_ns ? cur_spin_ns - prev_spin_ns : 0;
+			prev_spin_ns               = cur_spin_ns;
 			if (dt_ns == 0 || !m_valid) {
 				continue;
 			}
@@ -1249,6 +1405,8 @@ private:
 			const uint64_t gpu_delta = primary_delta + worker_delta;
 			const uint64_t guest_delta =
 			    proc_delta > gpu_delta ? proc_delta - gpu_delta : 0;
+			const uint64_t effective_worker_delta =
+			    worker_delta > spin_delta ? worker_delta - spin_delta : 0;
 			const int guest_logical =
 			    std::max(1, static_cast<int>(m_plan.guest_all_cpus.size()));
 			const double guest_util = std::clamp(
@@ -1259,7 +1417,7 @@ private:
 			const double primary_util = std::clamp(
 			    static_cast<double>(primary_delta) / static_cast<double>(dt_ns), 0.0, 1.0);
 			const double worker_util_cores =
-			    static_cast<double>(worker_delta) / static_cast<double>(dt_ns);
+			    static_cast<double>(effective_worker_delta) / static_cast<double>(dt_ns);
 			m_last_primary_util      = primary_util;
 			m_last_worker_util_cores = worker_util_cores;
 			const int worker_cap =
@@ -1292,6 +1450,8 @@ private:
 	std::unordered_map<int, int>            m_set_id_to_logical;
 	Thread::CoreAllocationPlan              m_plan;
 	Thread::AdaptiveGpuBudgetController     m_controller;
+	Thread::DominantGuestThreadController   m_dominant_controller;
+	uint64_t                                m_isolated_guest_tid = 0;
 	std::unordered_map<uint64_t, HostEntry> m_host_threads;
 };
 
@@ -1355,6 +1515,14 @@ bool Thread::ShouldGpuPoolSpin() {
 #else
 	return false;
 #endif
+}
+
+void Thread::RecordGpuPoolSpinNs(uint64_t spin_ns) noexcept {
+	g_gpu_pool_spin_ns.fetch_add(spin_ns, std::memory_order_relaxed);
+}
+
+uint64_t Thread::GetGpuPoolSpinNs() noexcept {
+	return g_gpu_pool_spin_ns.load(std::memory_order_relaxed);
 }
 
 Thread::CoreSchedulerStats Thread::GetCoreSchedulerStats() {

@@ -86,6 +86,7 @@ private:
 	std::atomic<uint64_t> m_pipe_produce_idx {0};
 	std::atomic<uint64_t> m_pipe_claim_idx {0};
 	std::atomic<size_t>   m_pipe_in_flight {0};
+	std::atomic<bool>     m_pipe_active {false};
 
 	std::mutex                 m_fault_mutex;
 	std::condition_variable    m_fault_cv;

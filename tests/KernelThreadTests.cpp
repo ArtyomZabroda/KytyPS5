@@ -374,6 +374,33 @@ TEST(KernelThread, CoreSchedulerStatsAndThreadDomainClassification) {
 }
 #endif
 
+TEST(KernelThread, DominantGuestThreadControllerHysteresis) {
+	Common::Thread::DominantGuestThreadController ctrl;
+
+	// Uniform parallel workload (90% vs 88%) must not isolate a single thread.
+	for (int i = 0; i < 4; ++i) {
+		EXPECT_EQ(ctrl.Update(100, 0.90, 0.88, 0.0, 3.0, true), 0u);
+	}
+
+	// Single dominant saturated thread (94% vs 24% + 2.0 other cores) promotes after 2 ticks.
+	EXPECT_EQ(ctrl.Update(100, 0.94, 0.24, 0.0, 2.0, true), 0u);
+	EXPECT_EQ(ctrl.Update(100, 0.94, 0.24, 0.0, 2.0, true), 100u);
+
+	// Stays isolated while hot.
+	EXPECT_EQ(ctrl.Update(100, 0.88, 0.25, 0.88, 2.0, true), 100u);
+
+	// Releases after 4 consecutive light ticks (< 0.65).
+	EXPECT_EQ(ctrl.Update(100, 0.50, 0.20, 0.50, 1.0, true), 100u);
+	EXPECT_EQ(ctrl.Update(100, 0.50, 0.20, 0.50, 1.0, true), 100u);
+	EXPECT_EQ(ctrl.Update(100, 0.50, 0.20, 0.50, 1.0, true), 100u);
+	EXPECT_EQ(ctrl.Update(100, 0.50, 0.20, 0.50, 1.0, true), 0u);
+
+	// Topology unable to isolate immediately resets.
+	EXPECT_EQ(ctrl.Update(200, 0.92, 0.20, 0.0, 1.5, true), 0u);
+	EXPECT_EQ(ctrl.Update(200, 0.92, 0.20, 0.0, 1.5, true), 200u);
+	EXPECT_EQ(ctrl.Update(200, 0.92, 0.20, 0.92, 1.5, false), 0u);
+}
+
 TEST(KernelThread, KernelPriorityReflectsGuestPthreadSetprio) {
 	ASSERT_EQ(LibKernel::PthreadSetprio(LibKernel::PthreadSelf(), 680), 0);
 	EXPECT_EQ(LibKernel::PthreadGetPriorityForKernel(LibKernel::PthreadSelf()), 680);

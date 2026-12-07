@@ -104,8 +104,31 @@ private:
 	int m_down_streak = 0;
 };
 
+// Universally detects when a single guest thread is saturated and clearly dominates the guest
+// domain so it can be granted an SMT-isolated physical P-core without hurting uniform parallel
+// workloads.
+class DominantGuestThreadController {
+public:
+	uint64_t Update(uint64_t top1_tid, double top1_util, double top2_util, double isolated_util,
+	                double other_guest_util_cores, bool can_isolate);
+	void     Reset() noexcept {
+		m_isolated_tid   = 0;
+		m_candidate_tid  = 0;
+		m_promote_streak = 0;
+		m_release_streak = 0;
+	}
+
+private:
+	uint64_t m_isolated_tid   = 0;
+	uint64_t m_candidate_tid  = 0;
+	int      m_promote_streak = 0;
+	int      m_release_streak = 0;
+};
+
 int                GetRecommendedGpuWorkerCount();
 bool               ShouldGpuPoolSpin();
+void               RecordGpuPoolSpinNs(uint64_t spin_ns) noexcept;
+uint64_t           GetGpuPoolSpinNs() noexcept;
 CoreSchedulerStats GetCoreSchedulerStats();
 ThreadDomain       ClassifyThreadDomain(uint64_t os_tid);
 
