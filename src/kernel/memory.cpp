@@ -820,7 +820,8 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
-		if (!Graphics::GuestGpu::IsGpuThread()) {
+		if (!Graphics::GuestGpu::IsGpuThread() &&
+		    !Graphics::DrawPrepWorkerPool::IsWorkerThread()) {
 			return false;
 		}
 		auto& buffers = GetGpuResources().GetBufferCache();
@@ -833,7 +834,7 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 
 void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) ||
-	    !Graphics::GuestGpu::IsGpuThread() ||
+	    (!Graphics::GuestGpu::IsGpuThread() && !Graphics::DrawPrepWorkerPool::IsWorkerThread()) ||
 	    !GetGpuResources().GetBufferCache().IsRegionGpuModified(vaddr, size) ||
 	    GetGpuResources().GetTextureCache().WriteBackTick(vaddr, size) != 0 ||
 	    !TryReadBufferBacking(vaddr, data, size)) {

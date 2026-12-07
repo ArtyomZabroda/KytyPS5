@@ -66,6 +66,8 @@ struct ReadMemoryStats {
 	uint64_t total_download_bytes = 0, total_copy_ranges = 0;
 	uint64_t sched_wait_ns = 0, sched_wait_max_ns = 0, prio_wait_ns = 0, total_dl_ns = 0;
 	uint64_t async_wait_cnt = 0, async_wait_ns = 0, async_wait_max_ns = 0;
+	uint64_t pending_async_hits = 0, attempt0_started = 0, attempt1_retries = 0;
+	uint64_t sync_fallbacks = 0, exact_byte_clean = 0;
 	std::unordered_map<uint64_t, ReadbackBufStat> per_buffer;
 };
 
@@ -87,7 +89,9 @@ void MaybeReportReadMemoryStats(ReadMemoryStats& s) {
 	             " read=%" PRIu64 ") downloads=%" PRIu64 " (write=%" PRIu64 " read=%" PRIu64
 	             ") skipped_not_gpu_dirty=%" PRIu64 " bytes=%.1fMiB ranges=%" PRIu64
 	             " total_dl=%.2fms sched_wait=%.2fms (max %.2fms) prio_wait=%.2fms"
-	             " async_wait=%.2fms (n=%" PRIu64 " max=%.2fms)\n",
+	             " async_wait=%.2fms (n=%" PRIu64 " max=%.2fms)"
+	             " diag{pending=%" PRIu64 " a0_new=%" PRIu64 " a1_retry=%" PRIu64
+	             " sync_fb=%" PRIu64 " exact_clean=%" PRIu64 "}\n",
 	             secs, s.calls_total, s.calls_write, s.calls_read, s.downloads_total,
 	             s.downloads_write, s.downloads_read, s.skipped_not_gpu_dirty,
 	             static_cast<double>(s.total_download_bytes) / (1024.0 * 1024.0),
@@ -96,7 +100,8 @@ void MaybeReportReadMemoryStats(ReadMemoryStats& s) {
 	             static_cast<double>(s.sched_wait_max_ns) / 1e6,
 	             static_cast<double>(s.prio_wait_ns) / 1e6,
 	             static_cast<double>(s.async_wait_ns) / 1e6, s.async_wait_cnt,
-	             static_cast<double>(s.async_wait_max_ns) / 1e6);
+	             static_cast<double>(s.async_wait_max_ns) / 1e6, s.pending_async_hits,
+	             s.attempt0_started, s.attempt1_retries, s.sync_fallbacks, s.exact_byte_clean);
 	std::vector<std::pair<uint64_t, ReadbackBufStat>> sorted(s.per_buffer.begin(),
 	                                                         s.per_buffer.end());
 	std::sort(sorted.begin(), sorted.end(),
@@ -258,7 +263,10 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			    // Start each packed range on its own 64-byte cache line.
 			    total_size += Common::AlignUp(end - start, 64);
 		    });
-		    m_gpu_modified_ranges.Subtract(address, bytes);
+		    {
+			    std::unique_lock lock(m_gpu_modified_mutex);
+			    m_gpu_modified_ranges.Subtract(address, bytes);
+		    }
 		    ForgetColorMetadataChecks(address, bytes);
 	    });
 	if (copies.empty()) {
@@ -362,6 +370,17 @@ bool BufferCache::HasPendingAsyncRange(uint64_t vaddr, uint64_t size) const noex
 	return PendingAsyncTickForRange(vaddr, size) != 0;
 }
 
+bool BufferCache::HasPendingAsyncExactRange(uint64_t vaddr, uint64_t size) const noexcept {
+	for (const auto& download: m_pending_async_downloads) {
+		for (const auto& range: download.exact_ranges) {
+			if (range.address < vaddr + size && vaddr < range.End()) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 uint64_t BufferCache::PendingAsyncTickForRange(uint64_t vaddr, uint64_t size) const noexcept {
 	uint64_t tick = 0;
 	for (const auto& download: m_pending_async_downloads) {
@@ -429,14 +448,17 @@ void BufferCache::DrainCompletedAsyncDownloads() {
 		done.swap(m_completed_async_ids);
 	}
 	std::vector<GuestRange> released;
-	for (const auto id: done) {
-		const auto it = std::ranges::find(m_pending_async_downloads, id,
-		                                  &PendingAsyncDownload::id);
-		if (it == m_pending_async_downloads.end()) {
-			continue;
+	{
+		std::unique_lock lock(m_gpu_modified_mutex);
+		for (const auto id: done) {
+			const auto it = std::ranges::find(m_pending_async_downloads, id,
+			                                  &PendingAsyncDownload::id);
+			if (it == m_pending_async_downloads.end()) {
+				continue;
+			}
+			released.insert(released.end(), it->ranges.begin(), it->ranges.end());
+			m_pending_async_downloads.erase(it);
 		}
-		released.insert(released.end(), it->ranges.begin(), it->ranges.end());
-		m_pending_async_downloads.erase(it);
 	}
 	// A page stays guarded while newer GPU bytes or another download still depend on it.
 	for (const auto& range: released) {
@@ -465,7 +487,9 @@ void BufferCache::FlushAsyncDownloads() {
 			continue;
 		}
 		std::vector<GuestRange> ranges;
+		std::vector<GuestRange> exact_ranges;
 		m_gpu_modified_ranges.ForEachInRange(start, end - start, [&](uint64_t first, uint64_t last) {
+			exact_ranges.push_back({first, last - first});
 			const auto begin = Common::AlignDown(first, TRACKER_PAGE_SIZE);
 			const auto limit = Common::AlignUp(last, TRACKER_PAGE_SIZE);
 			if (!ranges.empty() && begin <= ranges.back().End()) {
@@ -477,9 +501,16 @@ void BufferCache::FlushAsyncDownloads() {
 		const auto span_begin = std::max(ranges.front().address, buffer.CpuAddress());
 		const auto span_end   = std::min(ranges.back().End(), buffer.CpuAddress() + buffer.Size());
 		const auto id         = m_next_async_download_id++;
-		if (DownloadBufferMemory<true>(buffer, span_begin, span_end - span_begin, id)) {
+		{
+			std::unique_lock lock(m_gpu_modified_mutex);
 			m_pending_async_downloads.push_back(
-			    {id, m_scheduler.CurrentTick(), std::move(ranges)});
+			    {id, 0, std::move(ranges), std::move(exact_ranges)});
+		}
+		if (DownloadBufferMemory<true>(buffer, span_begin, span_end - span_begin, id)) {
+			m_pending_async_downloads.back().tick = m_scheduler.CurrentTick();
+		} else {
+			std::unique_lock lock(m_gpu_modified_mutex);
+			m_pending_async_downloads.pop_back();
 		}
 	}
 }
@@ -586,6 +617,13 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 				if (const uint64_t pending_tick = PendingAsyncTickForRange(vaddr, size);
 				    pending_tick != 0) {
 					if (attempt < 2) {
+						if (g_gpu_wait_stats_enabled) {
+							if (attempt == 0) {
+								++stats.pending_async_hits;
+							} else {
+								++stats.attempt1_retries;
+							}
+						}
 						if (pending_tick == m_scheduler.CurrentTick()) {
 							m_scheduler.Flush();
 						}
@@ -595,14 +633,20 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 					WaitPendingAsyncRange(vaddr, size);
 				}
 				if (IsRegionGpuModified(vaddr, size)) {
+					if (g_gpu_wait_stats_enabled && attempt == 0 &&
+					    !m_gpu_modified_ranges.Intersects(vaddr, size)) {
+						++stats.exact_byte_clean;
+					}
 					const auto start =
 					    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
 					const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
 					                          buffer.CpuAddress() + buffer.Size());
 					if (attempt < 2 && m_scheduler.Active()) {
 						std::vector<GuestRange> ranges;
+						std::vector<GuestRange> exact_ranges;
 						m_gpu_modified_ranges.ForEachInRange(
 						    start, end - start, [&](uint64_t first, uint64_t last) {
+							    exact_ranges.push_back({first, last - first});
 							    const auto begin = Common::AlignDown(first, TRACKER_PAGE_SIZE);
 							    const auto limit = Common::AlignUp(last, TRACKER_PAGE_SIZE);
 							    if (!ranges.empty() && begin <= ranges.back().End()) {
@@ -617,13 +661,22 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 							if (g_gpu_wait_stats_enabled) {
 								g_last_dl_timing = {};
 							}
+							{
+								std::unique_lock lock(m_gpu_modified_mutex);
+								m_pending_async_downloads.push_back(
+								    {id, 0, std::move(ranges), std::move(exact_ranges)});
+							}
 							if (DownloadBufferMemory<true>(buffer, start, end - start, id)) {
 								const auto tick = m_scheduler.CurrentTick();
+								m_pending_async_downloads.back().tick = tick;
 								if (buffer.readback_hits < UINT32_MAX) ++buffer.readback_hits;
-								m_pending_async_downloads.push_back(
-								    {id, tick, std::move(ranges)});
 								m_scheduler.Flush();
 								if (g_gpu_wait_stats_enabled) {
+									if (attempt == 0) {
+										++stats.attempt0_started;
+									} else {
+										++stats.attempt1_retries;
+									}
 									const auto& t = g_last_dl_timing;
 									++stats.downloads_total;
 									++(is_write ? stats.downloads_write : stats.downloads_read);
@@ -638,10 +691,14 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 								}
 								wait_tick = tick;
 								return;
+							} else {
+								std::unique_lock lock(m_gpu_modified_mutex);
+								m_pending_async_downloads.pop_back();
 							}
 						}
 					}
 					if (g_gpu_wait_stats_enabled) {
+						++stats.sync_fallbacks;
 						g_last_dl_timing = {};
 						const auto t0    = std::chrono::steady_clock::now();
 						const bool done  = DownloadBufferMemory<false>(buffer, start, end - start);
@@ -1122,7 +1179,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			auto& buffer = m_slot_buffers[written->id];
 			TouchBuffer(buffer);
 			InvalidateReadOnlySyncCache();
-			m_gpu_modified_ranges.Add(vaddr, size);
+			{
+				std::unique_lock lock(m_gpu_modified_mutex);
+				m_gpu_modified_ranges.Add(vaddr, size);
+			}
 			TrackReadbackWrite(buffer, written->id, vaddr, size);
 			ForgetColorMetadataChecks(vaddr, size);
 			return {&buffer, buffer.Offset(vaddr)};
@@ -1218,7 +1278,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
 		InvalidateReadOnlySyncCache();
-		m_gpu_modified_ranges.Add(vaddr, size);
+		{
+			std::unique_lock lock(m_gpu_modified_mutex);
+			m_gpu_modified_ranges.Add(vaddr, size);
+		}
 		TrackReadbackWrite(buffer, id, vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
 		if (written != nullptr) {
@@ -1386,7 +1449,12 @@ bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 }
 
 bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
-	return m_gpu_modified_ranges.Intersects(vaddr, size);
+	if (GuestGpu::IsGpuThread()) {
+		return m_gpu_modified_ranges.Intersects(vaddr, size) ||
+		       HasPendingAsyncExactRange(vaddr, size);
+	}
+	std::shared_lock lock(m_gpu_modified_mutex);
+	return m_gpu_modified_ranges.Intersects(vaddr, size) || HasPendingAsyncExactRange(vaddr, size);
 }
 
 bool BufferCache::HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size) {

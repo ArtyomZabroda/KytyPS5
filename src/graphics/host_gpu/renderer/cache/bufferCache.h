@@ -15,6 +15,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -170,14 +171,17 @@ private:
 		uint64_t vaddr = 0;
 		uint64_t size  = 0;
 	};
-	// Page-aligned ranges whose GPU bytes a queued download carries to the guest.
+	// Page-aligned ranges whose GPU bytes a queued download carries to the guest, plus exact
+	// GPU-written byte ranges for lock-free/shared-lock false-sharing checks.
 	struct PendingAsyncDownload {
-		uint64_t                 id   = 0;
-		uint64_t                 tick = 0;
-		std::vector<GuestRange>  ranges;
+		uint64_t                id   = 0;
+		uint64_t                tick = 0;
+		std::vector<GuestRange> ranges;
+		std::vector<GuestRange> exact_ranges;
 	};
 	void TrackReadbackWrite(const Buffer& buffer, BufferId id, uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool     HasPendingAsyncRange(uint64_t vaddr, uint64_t size) const noexcept;
+	[[nodiscard]] bool     HasPendingAsyncExactRange(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] uint64_t PendingAsyncTickForRange(uint64_t vaddr, uint64_t size) const noexcept;
 	void WaitPendingAsyncRange(uint64_t vaddr, uint64_t size);
 	void UnmarkCleanGpuPages(uint64_t begin, uint64_t end);
@@ -198,6 +202,7 @@ private:
 	Common::LeastRecentlyUsedCache<BufferId, uint64_t> m_lru_cache;
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
+	mutable std::shared_mutex                         m_gpu_modified_mutex;
 	RangeSet                                          m_gpu_modified_ranges;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;

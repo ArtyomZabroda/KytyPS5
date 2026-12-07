@@ -251,17 +251,21 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 	        static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::SharedMemory)] == 0) {
 		return;
 	}
-	auto& cache = context.GetBufferCache();
-	if (indirect_args != 0) {
-		cache.ReadMemory(indirect_args, sizeof(vk::DispatchIndirectCommand));
-		std::memcpy(input.workgroup_counts, reinterpret_cast<const void*>(indirect_args),
-		            sizeof(input.workgroup_counts));
-	}
 	// LDS has no contents to preserve between dispatches. The existing shader hazard
 	// barriers also order other users of this GPU-only utility buffer.
-	auto& storage = cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
-	const auto limit = std::min<uint64_t>(storage.Size(),
-	    context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange);
+	auto&      cache   = context.GetBufferCache();
+	auto&      storage = cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
+	const auto limit   = std::min<uint64_t>(
+        storage.Size(),
+        context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange);
+	if (indirect_args != 0) {
+		// Binding the full pre-allocated LDS utility buffer avoids a synchronous GPU readback
+		// stall of indirect_args on every indirect compute dispatch using storage-backed LDS.
+		EXIT_IF(input.lds_size_dwords == 0 ||
+		        uint64_t {input.lds_size_dwords} * sizeof(uint32_t) > limit);
+		bindings.shared_memory = {storage.Handle(), 0, limit};
+		return;
+	}
 	uint64_t size = sizeof(uint32_t);
 	if (std::ranges::find(input.workgroup_counts, 0u) == std::end(input.workgroup_counts)) {
 		size = uint64_t {input.lds_size_dwords} * sizeof(uint32_t);
