@@ -305,67 +305,6 @@ int Thread::AdaptiveGpuBudgetController::Update(double gpu_primary_util,
 	return current_budget;
 }
 
-uint64_t Thread::DominantGuestThreadController::Update(uint64_t top1_tid, double top1_util,
-                                                       double top2_util, double isolated_util,
-                                                       double other_guest_util_cores,
-                                                       bool   can_isolate,
-                                                       int    remaining_pool_logical_cpus) {
-	if (!can_isolate) {
-		Reset();
-		return 0;
-	}
-
-	const bool pool_saturated =
-	    remaining_pool_logical_cpus > 0 &&
-	    other_guest_util_cores >= 0.58 * static_cast<double>(remaining_pool_logical_cpus);
-	const bool pool_overloaded =
-	    remaining_pool_logical_cpus > 0 &&
-	    other_guest_util_cores >= 0.68 * static_cast<double>(remaining_pool_logical_cpus);
-
-	const bool top1_dominant = !pool_saturated && top1_tid != 0 && top1_util >= 0.80 &&
-	                           other_guest_util_cores >= 0.50 && (top1_util - top2_util) >= 0.15;
-
-	if (top1_dominant && top1_tid != m_isolated_tid) {
-		if (top1_tid == m_candidate_tid) {
-			++m_promote_streak;
-		} else {
-			m_candidate_tid  = top1_tid;
-			m_promote_streak = 1;
-		}
-		if (m_promote_streak >= 2) {
-			m_isolated_tid   = top1_tid;
-			m_candidate_tid  = 0;
-			m_promote_streak = 0;
-			m_release_streak = 0;
-			return m_isolated_tid;
-		}
-	} else {
-		m_candidate_tid  = 0;
-		m_promote_streak = 0;
-	}
-
-	if (m_isolated_tid != 0) {
-		if (pool_overloaded) {
-			Reset();
-			return 0;
-		}
-		const bool uniform_parallel = top2_util >= 0.78 && (top1_util - top2_util) < 0.10;
-		const bool release_cond = isolated_util < 0.65 || other_guest_util_cores < 0.25 ||
-		                          uniform_parallel || pool_saturated;
-		if (release_cond) {
-			++m_release_streak;
-			const int release_threshold = pool_saturated ? 2 : 4;
-			if (m_release_streak >= release_threshold) {
-				Reset();
-			}
-		} else {
-			m_release_streak = 0;
-		}
-	}
-
-	return m_isolated_tid;
-}
-
 #ifdef __linux__
 
 namespace {
@@ -385,14 +324,6 @@ int LowestCpuInList(const std::vector<int>& cpus) {
 		return -1;
 	}
 	return *std::ranges::min_element(cpus);
-}
-
-bool SoftGpuAffinityEnabled() noexcept {
-	static const bool enabled = [] {
-		const char* env = std::getenv("KYTY_SOFT_GPU_AFFINITY");
-		return env != nullptr && env[0] != '\0' && env[0] != '0';
-	}();
-	return enabled;
 }
 
 void ApplyLowPriorityNice(uint64_t host_tid, Thread::GuestThreadTier tier, int guest_priority) {
@@ -490,7 +421,7 @@ public:
 		}
 		if (role == Thread::HostThreadRole::HostBackground && tid != 0) {
 			(void)setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 10);
-		} else if (SoftGpuAffinityEnabled() && tid != 0 &&
+		} else if (tid != 0 &&
 		           (role == Thread::HostThreadRole::GpuPrimary || IsGpuWorkerRole(role))) {
 			if (setpriority(PRIO_PROCESS, static_cast<id_t>(tid), -5) == 0) {
 				m_can_boost_gpu_nice = true;
@@ -551,12 +482,12 @@ public:
 			}
 		}
 		cpu_set_t cpuset {};
-		if (BuildGuestCpuSetUnlocked(host_tid, tier, guest_mask, &cpuset)) {
+		if (BuildGuestCpuSetUnlocked(tier, guest_mask, &cpuset)) {
 			pthread_setaffinity_np(pt, sizeof(cpuset), &cpuset);
 		}
 		if (tier == Thread::GuestThreadTier::Low) {
 			ApplyLowPriorityNice(host_tid, tier, guest_priority);
-		} else if (SoftGpuAffinityEnabled() && !m_can_boost_gpu_nice && host_tid != 0) {
+		} else if (!m_can_boost_gpu_nice && host_tid != 0) {
 			(void)setpriority(PRIO_PROCESS, static_cast<id_t>(host_tid), 4);
 		}
 	}
@@ -567,11 +498,6 @@ public:
 		}
 		std::lock_guard lock(m_mutex);
 		m_guest_threads.erase(host_tid);
-		if (host_tid == m_isolated_guest_tid) {
-			m_isolated_guest_tid = 0;
-			m_dominant_controller.Reset();
-			ReapplyAllUnlocked();
-		}
 	}
 
 	Thread::CoreSchedulerStats GetStats() const {
@@ -703,25 +629,33 @@ private:
 			m_gpu_pool_worker_mask = BuildCpuSetFromList(m_plan.gpu_pool_worker_cpus);
 			m_gpu_pool_isolated.store(false, std::memory_order_release);
 		}
-		if (SoftGpuAffinityEnabled()) {
-			// Keep Thread_Gpu's primary physical core 100% exclusive while letting guest threads
-			// spill onto idle GpuWorker/GpuPoolWorker cores at lower nice priority.
-			cpu_set_t soft_guest = m_allowed;
-			for (const int cpu: m_plan.gpu_primary_cpus) {
+		// Keep Thread_Gpu's primary physical core 100% exclusive while letting guest threads
+		// spill onto idle GpuWorker/GpuPoolWorker cores at lower nice priority.
+		cpu_set_t soft_guest = m_allowed;
+		for (const int cpu: m_plan.gpu_primary_cpus) {
+			if (cpu >= 0 && cpu < CPU_SETSIZE) {
+				CPU_CLR(cpu, &soft_guest);
+			}
+		}
+		if (CPU_COUNT(&soft_guest) == 0) {
+			soft_guest = m_allowed;
+		}
+		m_guest_all_mask = soft_guest;
+		if (m_plan.guest_core_indices.size() >= 5 && m_plan.guest_core_indices.size() < 7 &&
+		    !m_plan.guest_core6_cpus.empty()) {
+			m_guest_core6_mask = BuildCpuSetFromList(m_plan.guest_core6_cpus);
+			m_guest_pool_mask  = soft_guest;
+			for (const int cpu: m_plan.guest_core6_cpus) {
 				if (cpu >= 0 && cpu < CPU_SETSIZE) {
-					CPU_CLR(cpu, &soft_guest);
+					CPU_CLR(cpu, &m_guest_pool_mask);
 				}
 			}
-			if (CPU_COUNT(&soft_guest) == 0) {
-				soft_guest = m_allowed;
+			if (CPU_COUNT(&m_guest_pool_mask) == 0) {
+				m_guest_pool_mask = soft_guest;
 			}
-			m_guest_all_mask   = soft_guest;
+		} else {
 			m_guest_pool_mask  = soft_guest;
 			m_guest_core6_mask = soft_guest;
-		} else {
-			m_guest_all_mask   = BuildCpuSetFromList(m_plan.guest_all_cpus);
-			m_guest_pool_mask  = BuildCpuSetFromList(m_plan.guest_pool_cpus);
-			m_guest_core6_mask = BuildCpuSetFromList(m_plan.guest_core6_cpus);
 		}
 		m_host_background_mask = BuildCpuSetFromList(m_plan.host_background_cpus);
 	}
@@ -766,79 +700,40 @@ private:
 		}
 	}
 
-	bool CanIsolateDominantGuestUnlocked() const noexcept {
-		static const bool disabled = [] {
-			const char* env = std::getenv("KYTY_NO_ISOLATE_MAIN_GUEST");
-			return env != nullptr && env[0] != '\0' && env[0] != '0';
-		}();
-		if (disabled || m_plan.guest_core_indices.size() < 3) {
-			return false;
-		}
-		const auto& iso_core = m_cores[m_plan.guest_core_indices[0]];
-		return iso_core.siblings.size() >= 2;
-	}
-
-	bool BuildGuestCpuSetUnlocked(uint64_t host_tid, Thread::GuestThreadTier tier,
-	                              uint64_t guest_mask, cpu_set_t* out) const {
+	bool BuildGuestCpuSetUnlocked(Thread::GuestThreadTier tier, uint64_t guest_mask,
+	                              cpu_set_t* out) const {
 		CPU_ZERO(out);
 		if (m_cores.empty()) {
 			return false;
 		}
-		bool ok = false;
 		if (m_plan.guest_core_indices.size() >= 7) {
 			const uint64_t effective = guest_mask & GUEST_CPU_MASK;
 			if (effective == 0 || effective == GUEST_CPU_MASK) {
 				*out = m_guest_all_mask;
-				ok   = true;
-			} else {
-				for (int g = 0; g < GUEST_CPU_COUNT; ++g) {
-					if ((effective & (1ull << g)) == 0) {
-						continue;
-					}
-					const size_t ps5_core = static_cast<size_t>(g / 2);
-					const size_t ps5_sib  = static_cast<size_t>(g % 2);
-					const auto&  host_core = m_cores[m_plan.guest_core_indices[ps5_core]];
-					CPU_SET(host_core.siblings[ps5_sib % host_core.siblings.size()], out);
-				}
-				ok = CPU_COUNT(out) > 0;
-			}
-		} else if (tier == Thread::GuestThreadTier::High) {
-			*out = m_guest_all_mask;
-			ok   = true;
-		} else {
-			const uint64_t effective = guest_mask & GUEST_CPU_MASK;
-			if (effective == GUEST_CORE6_MASK) {
-				*out = m_guest_core6_mask;
-			} else if (effective != 0 && (effective & GUEST_CORE6_MASK) == 0) {
-				*out = m_guest_pool_mask;
-			} else {
-				*out = m_guest_all_mask;
-			}
-			ok = true;
-		}
-		if (!ok) {
-			return false;
-		}
-
-		// When a single guest thread is saturated and clearly dominates the guest domain, isolate
-		// it on sibling 0 of the top guest P-core and keep all other guest threads off that core's
-		// SMT siblings so its single-thread IPC is not throttled by worker threads.
-		if (m_isolated_guest_tid != 0 && CanIsolateDominantGuestUnlocked()) {
-			const auto& iso_core = m_cores[m_plan.guest_core_indices[0]];
-			if (host_tid != 0 && host_tid == m_isolated_guest_tid) {
-				CPU_ZERO(out);
-				CPU_SET(iso_core.siblings[0], out);
 				return true;
 			}
-			cpu_set_t filtered = *out;
-			for (const int sib: iso_core.siblings) {
-				if (sib >= 0 && sib < CPU_SETSIZE) {
-					CPU_CLR(sib, &filtered);
+			for (int g = 0; g < GUEST_CPU_COUNT; ++g) {
+				if ((effective & (1ull << g)) == 0) {
+					continue;
 				}
+				const size_t ps5_core  = static_cast<size_t>(g / 2);
+				const size_t ps5_sib   = static_cast<size_t>(g % 2);
+				const auto&  host_core = m_cores[m_plan.guest_core_indices[ps5_core]];
+				CPU_SET(host_core.siblings[ps5_sib % host_core.siblings.size()], out);
 			}
-			if (CPU_COUNT(&filtered) > 0) {
-				*out = filtered;
-			}
+			return CPU_COUNT(out) > 0;
+		}
+		if (tier == Thread::GuestThreadTier::High) {
+			*out = m_guest_all_mask;
+			return true;
+		}
+		const uint64_t effective = guest_mask & GUEST_CPU_MASK;
+		if (effective == GUEST_CORE6_MASK) {
+			*out = m_guest_core6_mask;
+		} else if (effective != 0 && (effective & GUEST_CORE6_MASK) == 0) {
+			*out = m_guest_pool_mask;
+		} else {
+			*out = m_guest_all_mask;
 		}
 		return true;
 	}
@@ -864,8 +759,9 @@ private:
 			ApplyHostAffinityUnlocked(entry.pt, entry.role);
 		}
 		for (const auto& [tid, entry]: m_guest_threads) {
+			(void)tid;
 			cpu_set_t cpuset {};
-			if (BuildGuestCpuSetUnlocked(tid, entry.tier, entry.guest_mask, &cpuset)) {
+			if (BuildGuestCpuSetUnlocked(entry.tier, entry.guest_mask, &cpuset)) {
 				pthread_setaffinity_np(entry.pt, sizeof(cpuset), &cpuset);
 			}
 		}
@@ -950,63 +846,10 @@ private:
 			    primary_util, worker_util_cores, guest_util, worker_cap,
 			    m_plan.gpu_shares_primary_smt, m_current_budget, m_plan.gpu_budget_min,
 			    m_plan.gpu_budget_max);
-			bool need_reapply = false;
 			if (next_budget != m_current_budget) {
 				m_current_budget = next_budget;
 				m_plan = Thread::ComputeCoreAllocationPlan(m_cores, m_current_budget,
 				                                           m_active_gpu_workers);
-				need_reapply = true;
-			}
-
-			// Measure per-guest-thread utilization to universally detect any single-thread
-			// bottleneck (main thread, render thread, etc.) and isolate it on an exclusive P-core.
-			uint64_t top1_tid                = 0;
-			double   top1_util               = 0.0;
-			double   top2_util               = 0.0;
-			double   isolated_util           = 0.0;
-			double   total_guest_thread_util = 0.0;
-			for (auto& [tid, entry]: m_guest_threads) {
-				const uint64_t cur_ns = ReadThreadCpuNs(entry.pt);
-				const uint64_t d      = cur_ns > entry.last_cpu_ns ? cur_ns - entry.last_cpu_ns : 0;
-				entry.last_cpu_ns     = cur_ns;
-				const double util =
-				    std::clamp(static_cast<double>(d) / static_cast<double>(dt_ns), 0.0, 1.0);
-				total_guest_thread_util += util;
-				if (tid == m_isolated_guest_tid) {
-					isolated_util = util;
-				}
-				const uint64_t effective = entry.guest_mask & GUEST_CPU_MASK;
-				const bool     eligible =
-				    entry.tier != Thread::GuestThreadTier::Low && effective != GUEST_CORE6_MASK;
-				if (!eligible) {
-					continue;
-				}
-				if (util > top1_util) {
-					top2_util = top1_util;
-					top1_util = util;
-					top1_tid  = tid;
-				} else if (util > top2_util) {
-					top2_util = util;
-				}
-			}
-			const double other_guest_util = std::max(0.0, total_guest_thread_util - top1_util);
-			const bool   can_isolate      = CanIsolateDominantGuestUnlocked();
-			int          remaining_pool_logical = 0;
-			if (can_isolate) {
-				const int iso_sibs =
-				    static_cast<int>(m_cores[m_plan.guest_core_indices[0]].siblings.size());
-				remaining_pool_logical =
-				    std::max(0, static_cast<int>(m_plan.guest_pool_cpus.size()) - iso_sibs);
-			}
-			const uint64_t next_isolated = m_dominant_controller.Update(
-			    top1_tid, top1_util, top2_util, isolated_util, other_guest_util, can_isolate,
-			    remaining_pool_logical);
-			if (next_isolated != m_isolated_guest_tid) {
-				m_isolated_guest_tid = next_isolated;
-				need_reapply         = true;
-			}
-
-			if (need_reapply) {
 				ReapplyAllUnlocked();
 			}
 		}
@@ -1035,8 +878,6 @@ private:
 	std::vector<Thread::PhysicalCoreInfo>   m_cores;
 	Thread::CoreAllocationPlan              m_plan;
 	Thread::AdaptiveGpuBudgetController     m_controller;
-	Thread::DominantGuestThreadController   m_dominant_controller;
-	uint64_t                                m_isolated_guest_tid = 0;
 	std::unordered_map<uint64_t, HostEntry> m_host_threads;
 	std::unordered_map<uint64_t, GuestEntry> m_guest_threads;
 };
@@ -1510,8 +1351,6 @@ private:
 	std::unordered_map<int, int>            m_set_id_to_logical;
 	Thread::CoreAllocationPlan              m_plan;
 	Thread::AdaptiveGpuBudgetController     m_controller;
-	Thread::DominantGuestThreadController   m_dominant_controller;
-	uint64_t                                m_isolated_guest_tid = 0;
 	std::unordered_map<uint64_t, HostEntry> m_host_threads;
 };
 
