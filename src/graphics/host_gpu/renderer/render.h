@@ -258,7 +258,8 @@ struct Request;
 
 class RenderExecutor {
 public:
-	explicit RenderExecutor(RenderContext& context): m_context(context) {}
+	explicit RenderExecutor(RenderContext& context):
+	    m_context(context), m_texture_resolve_cache(TEXTURE_RESOLVE_CACHE_SETS) {}
 	~RenderExecutor();
 	KYTY_CLASS_NO_COPY(RenderExecutor);
 
@@ -384,6 +385,28 @@ private:
 	};
 	static constexpr uint32_t COMMITTED_SPAN_BITS = 10;
 
+	static constexpr uint32_t TEXTURE_RESOLVE_CACHE_SETS = 512;
+	static constexpr uint32_t TEXTURE_RESOLVE_CACHE_WAYS = 2;
+	struct TextureResolveCacheEntry {
+		uint64_t                resource_flags     = 0;
+		uint32_t                mip_count          = 0;
+		uint8_t                 dword_count        = 0;
+		std::array<uint32_t, 8> dwords {};
+		ImageId                 image_id {};
+		vk::ImageView           image_view         = nullptr;
+		TextureCache::ImageDesc desc {};
+		vk::ImageLayout         layout             = vk::ImageLayout::eUndefined;
+		uint64_t                view_resolve_epoch = 0;
+		uint64_t                view_tex_inv_epoch = 0;
+		uint64_t                view_draw_window   = 0;
+	};
+	struct TextureResolveCacheSet {
+		std::array<TextureResolveCacheEntry, TEXTURE_RESOLVE_CACHE_WAYS> ways {};
+		uint8_t                                                          next_way = 0;
+	};
+
+	static constexpr uint32_t LARGE_COMMITTED_SPANS = 16;
+
 	RenderContext&                        m_context;
 	bool                                  m_lod_stats = Config::LodStatsEnabled();
 	GraphicsBindings                      m_graphics_bindings;
@@ -393,6 +416,9 @@ private:
 	CachedIndexBuffer                     m_cached_ib;
 	std::array<CachedClampRange, 1u << CLAMP_CACHE_BITS>       m_clamp_cache {};
 	std::array<CommittedSpan, 1u << COMMITTED_SPAN_BITS>       m_committed_spans {};
+	std::array<CommittedSpan, LARGE_COMMITTED_SPANS>           m_large_committed_spans {};
+	uint8_t                                                    m_large_span_cursor = 0;
+	std::vector<TextureResolveCacheSet>                        m_texture_resolve_cache;
 	bool                                  m_rt_cache_hit            = false;
 	uint64_t                              m_last_ps_bindings_epoch  = 0;
 	const ShaderModule*                   m_last_ps_bindings_module = nullptr;

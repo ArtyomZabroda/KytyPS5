@@ -27,6 +27,7 @@ struct TextureBinding {
 	uint64_t                   view_resolve_epoch = 0;
 	uint64_t                   view_tex_inv_epoch = 0;
 	uint64_t                   view_draw_window   = 0;
+	uint16_t                   resolve_cache_slot = UINT16_MAX;
 };
 
 struct CachedStreamUpload {

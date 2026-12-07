@@ -631,14 +631,25 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid buffer discovery request\n");
 	}
+	auto& memo =
+	    m_find_memo[((vaddr >> CACHING_PAGEBITS) * 0x9e3779b97f4a7c15ull) >> (64u - FIND_MEMO_BITS)];
+	if (memo.buffer_epoch == m_buffer_set_epoch && vaddr >= memo.start &&
+	    vaddr + size <= memo.end) {
+		return memo.id;
+	}
 	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
 	if (owner != nullptr && *owner) {
 		auto& buffer = m_slot_buffers[*owner];
 		if (buffer.IsInBounds(vaddr, size)) {
+			memo = {buffer.CpuAddress(), buffer.CpuAddress() + buffer.Size(), m_buffer_set_epoch,
+			        *owner};
 			return *owner;
 		}
 	}
-	return CreateBuffer(vaddr, size);
+	const auto  id     = CreateBuffer(vaddr, size);
+	const auto& buffer = m_slot_buffers[id];
+	memo = {buffer.CpuAddress(), buffer.CpuAddress() + buffer.Size(), m_buffer_set_epoch, id};
+	return id;
 }
 
 BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t size) {

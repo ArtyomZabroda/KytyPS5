@@ -41,7 +41,14 @@ private:
 		}
 	};
 
+	static constexpr std::size_t FAST_CACHE_SIZE = 256;
+	struct FastEntry {
+		SamplerKey  key {};
+		vk::Sampler sampler = nullptr;
+	};
+
 	GraphicContext&                                             m_graphics;
+	std::array<FastEntry, FAST_CACHE_SIZE>                      m_fast_cache {};
 	std::unordered_map<SamplerKey, vk::Sampler, SamplerKeyHash> m_samplers;
 };
 

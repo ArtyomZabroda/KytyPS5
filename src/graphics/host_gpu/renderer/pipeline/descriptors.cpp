@@ -735,6 +735,41 @@ void RenderExecutor::ResetBindings() {
 	m_bound_images.clear();
 }
 
+static uint64_t PackImageResourceResolveFlags(const ShaderRecompiler::IR::ImageResource& r) noexcept {
+	return (static_cast<uint64_t>(r.resource_class) & 0xfull) |
+	       ((static_cast<uint64_t>(r.numeric_class) & 0xfull) << 4u) |
+	       ((static_cast<uint64_t>(r.dimension) & 0xfull) << 8u) |
+	       ((static_cast<uint64_t>(r.mip_mode) & 0xfull) << 12u) |
+	       ((static_cast<uint64_t>(static_cast<uint8_t>(r.conversion_format))) << 16u) |
+	       ((static_cast<uint64_t>(static_cast<uint8_t>(r.srgb_decode))) << 24u) |
+	       (uint64_t {r.read} << 32u) | (uint64_t {r.written} << 33u) |
+	       (uint64_t {r.atomic} << 34u) | (uint64_t {r.atomic64} << 35u) |
+	       (uint64_t {r.unfiltered_access_only} << 36u) |
+	       (uint64_t {r.sample_access_only} << 37u) | (uint64_t {r.depth_compare} << 38u) |
+	       (uint64_t {r.skip_degamma} << 39u) | (uint64_t {r.cube} << 40u) |
+	       (uint64_t {r.r128} << 41u) | (uint64_t {r.heap} << 42u);
+}
+
+static uint32_t TextureResolveSetIndex(
+    uint64_t flags, uint32_t mip_count,
+    const ShaderRecompiler::IR::DescriptorValue& value) noexcept {
+	auto load_pair = [&](uint32_t idx) -> uint64_t {
+		const uint64_t lo = idx < value.dword_count ? value.dwords[idx] : 0u;
+		const uint64_t hi = (idx + 1u) < value.dword_count ? value.dwords[idx + 1u] : 0u;
+		return lo | (hi << 32u);
+	};
+	uint64_t h = flags ^ (uint64_t {mip_count} * 0x9e3779b97f4a7c15ull) ^
+	             (uint64_t {value.dword_count} * 0xbf58476d1ce4e5b9ull);
+	h ^= load_pair(0) * 0x9e3779b97f4a7c15ull;
+	h ^= load_pair(2) * 0xbf58476d1ce4e5b9ull;
+	h ^= load_pair(4) * 0x94d049bb133111ebull;
+	h ^= load_pair(6) * 0x517cc1b727220a95ull;
+	h ^= h >> 30u;
+	h *= 0xbf58476d1ce4e5b9ull;
+	h ^= h >> 27u;
+	return static_cast<uint32_t>(h) & (512u - 1u);
+}
+
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -757,16 +792,72 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			image = {};
 			continue;
 		}
-		auto& source = prepared.image_sources[i];
+		auto&       source = prepared.image_sources[i];
+		const auto& value  = snapshot.images[i];
 		// ResolveTexture counts mip stats.
-		if (m_lod_stats || source.module != runtime.module->id ||
-		    source.value != snapshot.images[i] ||
+		if (m_lod_stats || source.module != runtime.module->id || source.value != value ||
 		    !resolve_cache.Reuse(image.image_id, image.desc.stamp)) {
-			source       = {snapshot.images[i], runtime.module->id};
-			auto binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
-			binding.mip_views.swap(image.mip_views);
-			binding.mip_views.clear();
-			image = std::move(binding);
+			bool hit = false;
+			if (!m_lod_stats && value.dword_count <= 8u) {
+				const auto&    resource  = program.info.images[i];
+				const uint64_t flags     = PackImageResourceResolveFlags(resource);
+				const uint32_t mip_count = resource.mip_count;
+				const uint32_t set_idx   = TextureResolveSetIndex(flags, mip_count, value);
+				auto&          set       = m_texture_resolve_cache[set_idx];
+				const size_t   cmp_bytes = static_cast<size_t>(value.dword_count) * sizeof(uint32_t);
+				for (uint32_t way = 0; way < TEXTURE_RESOLVE_CACHE_WAYS; ++way) {
+					const auto& entry = set.ways[way];
+					if (entry.image_id && entry.resource_flags == flags &&
+					    entry.mip_count == mip_count && entry.dword_count == value.dword_count &&
+					    std::memcmp(entry.dwords.data(), value.dwords.data(), cmp_bytes) == 0 &&
+					    resolve_cache.Reuse(entry.image_id, entry.desc.stamp)) {
+						source                   = {value, runtime.module->id};
+						image.image_id           = entry.image_id;
+						image.image_view         = entry.image_view;
+						image.desc               = entry.desc;
+						image.layout             = entry.layout;
+						image.mip_views.clear();
+						image.view_resolve_epoch = entry.view_resolve_epoch;
+						image.view_tex_inv_epoch = entry.view_tex_inv_epoch;
+						image.view_draw_window   = entry.view_draw_window;
+						image.resolve_cache_slot = static_cast<uint16_t>((set_idx << 1u) | way);
+						hit                      = true;
+						break;
+					}
+				}
+				if (!hit) {
+					source       = {value, runtime.module->id};
+					auto binding = ResolveTexture(resource, value);
+					binding.mip_views.swap(image.mip_views);
+					binding.mip_views.clear();
+					image                    = std::move(binding);
+					image.resolve_cache_slot = UINT16_MAX;
+					if (image.image_id && image.desc.stamp.epoch != 0) {
+						const uint32_t way   = set.next_way;
+						set.next_way         = static_cast<uint8_t>(way ^ 1u);
+						auto& entry          = set.ways[way];
+						entry.resource_flags = flags;
+						entry.mip_count      = mip_count;
+						entry.dword_count    = static_cast<uint8_t>(value.dword_count);
+						entry.dwords         = value.dwords;
+						entry.image_id       = image.image_id;
+						entry.image_view     = nullptr;
+						entry.desc           = image.desc;
+						entry.layout         = image.layout;
+						entry.view_resolve_epoch = 0;
+						entry.view_tex_inv_epoch = 0;
+						entry.view_draw_window   = 0;
+						image.resolve_cache_slot = static_cast<uint16_t>((set_idx << 1u) | way);
+					}
+				}
+			} else {
+				source       = {value, runtime.module->id};
+				auto binding = ResolveTexture(program.info.images[i], value);
+				binding.mip_views.swap(image.mip_views);
+				binding.mip_views.clear();
+				image                    = std::move(binding);
+				image.resolve_cache_slot = UINT16_MAX;
+			}
 		}
 		BindImage(image.image_id, image.desc.type == TextureCache::BindingType::Storage);
 	}
@@ -799,6 +890,18 @@ uint64_t RenderExecutor::ClampRangeCached(uint64_t addr, uint64_t req_size, bool
 				return span.end - addr;
 			}
 		}
+		for (const auto& large: m_large_committed_spans) {
+			if (large.epoch == range_epoch && addr >= large.start && addr < large.end) {
+				if (req_size <= large.end - addr) {
+					span = large;
+					return req_size;
+				}
+				if (large.hit_hole) {
+					span = large;
+					return large.end - addr;
+				}
+			}
+		}
 		const uint64_t clamped  = Libs::LibKernel::Memory::ClampRangeSize(addr, req_size, false);
 		const uint64_t end      = addr + clamped;
 		const bool     hit_hole = clamped < req_size;
@@ -808,6 +911,24 @@ uint64_t RenderExecutor::ClampRangeCached(uint64_t addr, uint64_t req_size, bool
 			span.hit_hole |= hit_hole;
 		} else {
 			span = {addr, end, range_epoch, hit_hole};
+		}
+		if (span.end - span.start >= (2ull << 20u)) {
+			bool merged = false;
+			for (auto& large: m_large_committed_spans) {
+				if (large.epoch == range_epoch && span.start <= large.end &&
+				    span.end >= large.start) {
+					large.start = std::min(large.start, span.start);
+					large.end   = std::max(large.end, span.end);
+					large.hit_hole |= span.hit_hole;
+					merged = true;
+					break;
+				}
+			}
+			if (!merged) {
+				m_large_committed_spans[m_large_span_cursor] = span;
+				m_large_span_cursor =
+				    static_cast<uint8_t>((m_large_span_cursor + 1u) & (LARGE_COMMITTED_SPANS - 1u));
+			}
 		}
 		return clamped;
 	}
@@ -982,6 +1103,18 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 				binding.view_resolve_epoch = resolve_epoch;
 				binding.view_tex_inv_epoch = tex_inv_epoch;
 				binding.view_draw_window   = draw_window;
+				if (binding.resolve_cache_slot != UINT16_MAX) {
+					auto& entry =
+					    m_texture_resolve_cache[binding.resolve_cache_slot >> 1u]
+					        .ways[binding.resolve_cache_slot & 1u];
+					if (entry.image_id == binding.image_id &&
+					    entry.desc.stamp.epoch == binding.desc.stamp.epoch) {
+						entry.image_view         = binding.image_view;
+						entry.view_resolve_epoch = resolve_epoch;
+						entry.view_tex_inv_epoch = tex_inv_epoch;
+						entry.view_draw_window   = draw_window;
+					}
+				}
 			}
 		}
 	}

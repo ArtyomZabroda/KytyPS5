@@ -243,11 +243,20 @@ private:
 		BufferId id {};
 	};
 
+	static constexpr uint32_t FIND_MEMO_BITS = 9;
+	struct FindMemo {
+		uint64_t start        = 0;
+		uint64_t end          = 0;
+		uint64_t buffer_epoch = 0;
+		BufferId id {};
+	};
+
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};
 	std::array<SyncedRange, 1u << SYNCED_RANGE_BITS>  m_synced_ranges {};
 	std::array<PageMemo, 1u << PAGE_MEMO_BITS>        m_page_memo {};
 	std::array<ObtainMemo, 1u << OBTAIN_MEMO_BITS>    m_obtain_memo {};
 	std::array<WrittenMemo, 1u << WRITTEN_MEMO_BITS>  m_written_memo {};
+	std::array<FindMemo, 1u << FIND_MEMO_BITS>        m_find_memo {};
 	uint64_t                                          m_draw_window      = 0;
 	uint64_t                                          m_sync_epoch       = 1;
 	uint64_t                                          m_buffer_set_epoch = 1;
