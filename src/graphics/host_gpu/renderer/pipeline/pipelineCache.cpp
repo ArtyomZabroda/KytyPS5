@@ -941,7 +941,12 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 bool PipelineCache::TryPrepareGraphicsProgramsReadOnly(
     const HW::Context& context, const HW::UserConfig& user_config, const HW::Shader& shaders,
     DrawRenderState& state, ShaderRecompiler::IR::ResourceSnapshot& vs_resources,
-    ShaderRecompiler::IR::ResourceSnapshot& ps_resources, ReadOnlyScratch& scratch) const {
+    ShaderRecompiler::IR::ResourceSnapshot& ps_resources, ReadOnlyScratch& scratch,
+    DeferredPsImageHeap* deferred_ps) const {
+	if (deferred_ps != nullptr) {
+		deferred_ps->program    = nullptr;
+		deferred_ps->vs_program = nullptr;
+	}
 	if (state.indirect_draw || user_config.GetPrimType() == Prospero::PrimitiveType::kPatch ||
 	    context.HasObjectPrimitiveIdOutput()) {
 		return false;
@@ -1087,9 +1092,8 @@ bool PipelineCache::TryPrepareGraphicsProgramsReadOnly(
 	auto push_data =
 	    ShaderRecompiler::IR::PushData::GraphicsWindow(false, false, vs_info.user_clip_planes);
 
-	auto lookup_stage = [&](ShaderType stage, const ShaderParams& params, const auto& input_info,
-	                        ShaderRecompiler::IR::ResourceSnapshot& out_resources,
-	                        ShaderStageRuntime&                     out_stage) -> const ShaderModule* {
+	auto find_cached_program = [&](ShaderType stage, const ShaderParams& params,
+	                               const auto& input_info) -> const Program* {
 		scratch.key.stage           = stage;
 		scratch.key.hash            = params.hash;
 		scratch.key.user_data_count = params.user_data_count;
@@ -1099,8 +1103,17 @@ bool PipelineCache::TryPrepareGraphicsProgramsReadOnly(
 		    it->second.call_source != nullptr) {
 			return nullptr;
 		}
-		const auto& cached = it->second;
-		for (const auto& mod: cached.modules) {
+		return &it->second;
+	};
+
+	auto lookup_stage = [&](ShaderType stage, const ShaderParams& params, const auto& input_info,
+	                        ShaderRecompiler::IR::ResourceSnapshot& out_resources,
+	                        ShaderStageRuntime&                     out_stage) -> const ShaderModule* {
+		const auto* cached = find_cached_program(stage, params, input_info);
+		if (cached == nullptr) {
+			return nullptr;
+		}
+		for (const auto& mod: cached->modules) {
 			if (mod.info.info.uses_image_heap) {
 				return nullptr;
 			}
@@ -1112,11 +1125,11 @@ bool PipelineCache::TryPrepareGraphicsProgramsReadOnly(
 		    .read_specialization_memory = ReadShaderGuestMemory,
 		    .image_heap                 = nullptr,
 		};
-		if (!ShaderRecompiler::IR::MaterializeResources(cached.resource_plan, runtime, out_resources,
+		if (!ShaderRecompiler::IR::MaterializeResources(cached->resource_plan, runtime, out_resources,
 		                                                scratch.specialization)) {
 			return nullptr;
 		}
-		for (const auto& candidate: cached.modules) {
+		for (const auto& candidate: cached->modules) {
 			const auto& layout = candidate.info.bindings;
 			if (layout.push_data_start_dword ==
 			        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) &&
@@ -1130,6 +1143,51 @@ bool PipelineCache::TryPrepareGraphicsProgramsReadOnly(
 	};
 
 	if (pixel_active) {
+		const auto* ps_cached = find_cached_program(ShaderType::Pixel, ps_params, ps_info);
+		if (ps_cached == nullptr) {
+			return false;
+		}
+		bool ps_uses_image_heap = false;
+		for (const auto& mod: ps_cached->modules) {
+			if (mod.info.info.uses_image_heap) {
+				ps_uses_image_heap = true;
+				break;
+			}
+		}
+		if (ps_uses_image_heap) {
+			if (deferred_ps == nullptr || m_image_heap == nullptr) {
+				return false;
+			}
+			const auto* vs_cached =
+			    find_cached_program(vs_info.logical_stage, vs_params, vs_info);
+			if (vs_cached == nullptr) {
+				return false;
+			}
+			for (const auto& mod: vs_cached->modules) {
+				if (mod.info.info.uses_image_heap) {
+					return false;
+				}
+			}
+			const auto vs_udata =
+			    std::span(vs_params.user_data).first(vs_params.user_data_count);
+			ShaderRecompiler::IR::SrtRuntime vs_runtime {
+			    .user_data                  = vs_udata,
+			    .shader_base                = vs_params.Base(),
+			    .read_specialization_memory = ReadShaderGuestMemory,
+			    .image_heap                 = nullptr,
+			};
+			if (!ShaderRecompiler::IR::MaterializeResources(
+			        vs_cached->resource_plan, vs_runtime, vs_resources,
+			        deferred_ps->vs_specialization)) {
+				return false;
+			}
+			deferred_ps->program           = ps_cached;
+			deferred_ps->params            = ps_params;
+			deferred_ps->push_window       = push_data;
+			deferred_ps->color_output_mask = color_output_mask;
+			deferred_ps->vs_program        = vs_cached;
+			return true;
+		}
 		const auto* ps_mod =
 		    lookup_stage(ShaderType::Pixel, ps_params, ps_info, ps_resources, ps_info.stage);
 		if (ps_mod == nullptr) {
@@ -1150,6 +1208,64 @@ bool PipelineCache::TryPrepareGraphicsProgramsReadOnly(
 		return false;
 	}
 	return true;
+}
+
+bool PipelineCache::CompleteDeferredImageHeapDraw(
+    const DeferredPsImageHeap& deferred, DrawRenderState& state,
+    ShaderRecompiler::IR::ResourceSnapshot& vs_resources,
+    ShaderRecompiler::IR::ResourceSnapshot& ps_resources, ReadOnlyScratch& scratch) {
+	const auto* ps_cached = static_cast<const Program*>(deferred.program);
+	const auto* vs_cached = static_cast<const Program*>(deferred.vs_program);
+	if (ps_cached == nullptr || vs_cached == nullptr || m_image_heap == nullptr) {
+		return false;
+	}
+	const auto ps_udata =
+	    std::span(deferred.params.user_data).first(deferred.params.user_data_count);
+	ShaderRecompiler::IR::SrtRuntime ps_runtime {
+	    .user_data                  = ps_udata,
+	    .shader_base                = deferred.params.Base(),
+	    .read_specialization_memory = ReadShaderGuestMemory,
+	    .image_heap                 = m_image_heap,
+	};
+	if (!ShaderRecompiler::IR::MaterializeResources(ps_cached->resource_plan, ps_runtime,
+	                                                ps_resources, scratch.specialization)) {
+		return false;
+	}
+	auto                push_data = deferred.push_window;
+	const ShaderModule* ps_mod    = nullptr;
+	for (const auto& candidate: ps_cached->modules) {
+		const auto& layout = candidate.info.bindings;
+		if (layout.push_data_start_dword ==
+		        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) &&
+		    candidate.specialization == scratch.specialization) {
+			state.ps_input_info.stage = {.module = &candidate, .resources = &ps_resources};
+			candidate.info.bindings.AdvancePushData(push_data, candidate.info.stage);
+			ps_mod = &candidate;
+			break;
+		}
+	}
+	if (ps_mod == nullptr) {
+		return false;
+	}
+	for (const auto& output: ps_mod->info.info.outputs) {
+		if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
+		    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
+			state.mrt_mask |= 1u << output.location;
+		}
+	}
+	state.mrt_mask &= deferred.color_output_mask;
+
+	for (const auto& candidate: vs_cached->modules) {
+		const auto& layout = candidate.info.bindings;
+		if (layout.push_data_start_dword ==
+		        push_data.StartFor(layout.ShaderDataDwords(), candidate.info.stage) &&
+		    candidate.specialization == deferred.vs_specialization) {
+			state.vertex_info[0].stage = {.module = &candidate, .resources = &vs_resources};
+			candidate.info.bindings.AdvancePushData(push_data, candidate.info.stage);
+			return true;
+		}
+	}
+	return false;
 }
 
 const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,

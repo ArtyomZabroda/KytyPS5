@@ -163,6 +163,7 @@ private:
 		DrawRenderState                        state;
 		ShaderRecompiler::IR::ResourceSnapshot vs_resources;
 		ShaderRecompiler::IR::ResourceSnapshot ps_resources;
+		PipelineCache::DeferredPsImageHeap     deferred_ps {};
 		bool                                   is_auto  = false;
 		bool                                   prepared = false;
 		std::atomic<bool>                      ready {false};

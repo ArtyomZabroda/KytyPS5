@@ -909,7 +909,7 @@ void CommandProcessor::PrepareBatchItem(size_t worker_idx, size_t slot_idx) {
 	item.state    = DrawRenderState {};
 	item.prepared = m_renderer.GetPipelineCache().TryPrepareGraphicsProgramsReadOnly(
 	    item.ctx, item.ucfg, item.sh_ctx, item.state, item.vs_resources, item.ps_resources,
-	    m_worker_scratch[worker_idx]);
+	    m_worker_scratch[worker_idx], &item.deferred_ps);
 	item.ready.store(true, std::memory_order_release);
 }
 
@@ -929,6 +929,12 @@ void CommandProcessor::ConsumeOnePreparedDraw(CommandBuffer& cmd, RenderExecutor
 #endif
 			}
 		}
+	}
+	if (item.prepared && item.deferred_ps.program != nullptr) {
+		m_renderer.GetImageHeap().BeginDraw();
+		item.prepared = m_renderer.GetPipelineCache().CompleteDeferredImageHeapDraw(
+		    item.deferred_ps, item.state, item.vs_resources, item.ps_resources,
+		    m_worker_scratch[pool.WorkerCount()]);
 	}
 	if (!item.prepared) {
 		pool.WaitPipelineIdle();

@@ -322,6 +322,12 @@ void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
 	}
 	const auto format = DecodeNativeDescriptor<ShaderTextureResource>(key.value).Format();
 	key.depth_view = SampledDepthCompareFormat(format, view.root.depth_compare).has_value();
+	if (const uint32_t prev = view.slots[offset]; prev != 0u) {
+		const auto& elem = m_elements[prev & ElementMask];
+		if (elem.state == State::Live && elem.kind == kind && elem.key == key) {
+			return;
+		}
+	}
 	Assign(view, offset, Intern(view, kind, key));
 }
 

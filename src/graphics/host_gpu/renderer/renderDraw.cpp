@@ -1371,8 +1371,8 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state, bool programs_prepared) {
-	m_context.GetImageHeap().BeginDraw();
 	if (!programs_prepared) {
+		m_context.GetImageHeap().BeginDraw();
 		m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
 	}
 	// Vertex programs the host cannot run are not compiled.

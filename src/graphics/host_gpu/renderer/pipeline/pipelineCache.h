@@ -219,14 +219,29 @@ public:
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 	};
 
+	struct DeferredPsImageHeap {
+		const void*                                  program           = nullptr;
+		ShaderParams                                 params            {};
+		ShaderRecompiler::IR::PushData::Window       push_window       {};
+		uint32_t                                     color_output_mask = 0;
+		const void*                                  vs_program        = nullptr;
+		ShaderRecompiler::IR::ResourceSpecialization vs_specialization {};
+	};
+
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
 	// Thread-safe read-only lookup & resource materialization for parallel draw prep.
-	// Returns false on cache miss, tessellation, mesh, indirect draw, call_source, or image_heap.
+	// Returns false on cache miss, tessellation, mesh, indirect draw, call_source, or unsupported image_heap.
 	[[nodiscard]] bool TryPrepareGraphicsProgramsReadOnly(
 	    const HW::Context& context, const HW::UserConfig& user_config, const HW::Shader& shaders,
 	    DrawRenderState& state, ShaderRecompiler::IR::ResourceSnapshot& vs_resources,
-	    ShaderRecompiler::IR::ResourceSnapshot& ps_resources, ReadOnlyScratch& scratch) const;
+	    ShaderRecompiler::IR::ResourceSnapshot& ps_resources, ReadOnlyScratch& scratch,
+	    DeferredPsImageHeap* deferred_ps = nullptr) const;
+	// Completes a draw whose pixel shader uses ImageHeap on Thread_Gpu after BeginDraw().
+	[[nodiscard]] bool CompleteDeferredImageHeapDraw(
+	    const DeferredPsImageHeap& deferred, DrawRenderState& state,
+	    ShaderRecompiler::IR::ResourceSnapshot& vs_resources,
+	    ShaderRecompiler::IR::ResourceSnapshot& ps_resources, ReadOnlyScratch& scratch);
 	void InvalidateLastStageCaches() noexcept {
 		m_last_ps.ctx     = nullptr;
 		m_last_ps.program = nullptr;
