@@ -6,6 +6,7 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 
 #include <array>
+#include <atomic>
 #include <bit>
 
 namespace Libs::Graphics::HW {
@@ -627,15 +628,18 @@ public:
 	KYTY_CLASS_DEFAULT_COPY(Context);
 
 	void Reset() {
+		const auto saved_context_id         = m_context_id;
 		const auto next_rt_gen              = m_rt_gen + 1;
 		const auto next_ps_context_gen      = m_ps_context_gen + 1;
 		const auto next_pipeline_static_gen = m_pipeline_static_gen + 1;
 		*this                               = Context();
+		m_context_id                        = saved_context_id;
 		m_rt_gen                            = next_rt_gen;
 		m_ps_context_gen                    = next_ps_context_gen;
 		m_pipeline_static_gen               = next_pipeline_static_gen;
 	}
 
+	[[nodiscard]] uint64_t ContextId() const noexcept { return m_context_id; }
 	[[nodiscard]] uint64_t RtGen() const noexcept { return m_rt_gen; }
 	[[nodiscard]] uint64_t PsContextGen() const noexcept { return m_ps_context_gen; }
 	[[nodiscard]] uint64_t PipelineStaticGen() const noexcept { return m_pipeline_static_gen; }
@@ -1095,6 +1099,12 @@ private:
 
 	ShaderRegisters m_sh_regs;
 
+	static uint64_t NextContextId() noexcept {
+		static std::atomic<uint64_t> next {1};
+		return next.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	uint64_t m_context_id          = NextContextId();
 	uint64_t m_rt_gen              = 1;
 	uint64_t m_ps_context_gen      = 1;
 	uint64_t m_pipeline_static_gen = 1;

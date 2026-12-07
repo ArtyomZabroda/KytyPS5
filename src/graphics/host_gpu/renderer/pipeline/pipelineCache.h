@@ -314,7 +314,7 @@ private:
 	LastVsCache m_last_vs;
 
 	struct LastGfxPipelineCache {
-		const HW::Context*       ctx                    = nullptr;
+		uint64_t                 context_id             = 0;
 		uint64_t                 pipeline_static_gen    = 0;
 		uint64_t                 rt_gen                 = 0;
 		uint64_t                 prim_gen               = 0;

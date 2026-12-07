@@ -1079,7 +1079,7 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	EXIT_IF(state.width == 0 || state.height == 0 || state.num_layers == 0 ||
 	        state.width == std::numeric_limits<uint32_t>::max() ||
 	        state.height == std::numeric_limits<uint32_t>::max());
-	if (!feedback_aspects && m_cached_rt.ctx == &buffer.GetRegisters() &&
+	if (!feedback_aspects && m_cached_rt.context_id == buffer.GetRegisters().ContextId() &&
 	    m_cached_rt.rt_gen == buffer.GetRegisters().RtGen() &&
 	    m_cached_rt.resolve_epoch == m_context.GetResolveCache().Epoch() &&
 	    m_cached_rt.host_epoch == m_context.GetTextureCache().InvalidateEpoch() &&
@@ -1398,7 +1398,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	const auto  host_epoch    = m_context.GetTextureCache().InvalidateEpoch();
 	const auto  draw_window   = m_context.GetBufferCache().DrawWindow();
 	const auto  tick          = m_context.GetCommandScheduler().CurrentTick();
-	if (m_cached_rt.valid && m_cached_rt.ctx == &hw && m_cached_rt.rt_gen == hw.RtGen() &&
+	if (m_cached_rt.valid && m_cached_rt.context_id == hw.ContextId() && m_cached_rt.rt_gen == hw.RtGen() &&
 	    m_cached_rt.mrt_mask == state.mrt_mask && m_cached_rt.resolve_epoch == resolve_epoch &&
 	    m_cached_rt.host_epoch == host_epoch && !m_cached_rt.had_depth_load_clear &&
 	    (!m_cached_rt.has_clear_keys ||
@@ -1466,7 +1466,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 			break;
 		}
 	}
-	m_cached_rt.ctx                  = &hw;
+	m_cached_rt.context_id           = hw.ContextId();
 	m_cached_rt.rt_gen               = hw.RtGen();
 	m_cached_rt.resolve_epoch        = resolve_epoch;
 	m_cached_rt.host_epoch           = host_epoch;

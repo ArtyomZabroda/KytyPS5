@@ -1199,7 +1199,8 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 
 	const auto alpha_blend_source =
 	    ps_active ? ps_input_info.alpha_blend_source : ShaderAlphaBlendSource::None;
-	if (!tessellation && !mesh && m_last_gfx.pipeline != nullptr && m_last_gfx.ctx == &ctx &&
+	if (!tessellation && !mesh && m_last_gfx.pipeline != nullptr &&
+	    m_last_gfx.context_id == ctx.ContextId() &&
 	    m_last_gfx.pipeline_static_gen == ctx.PipelineStaticGen() &&
 	    m_last_gfx.rt_gen == ctx.RtGen() && m_last_gfx.prim_gen == user_config.PrimGen() &&
 	    m_last_gfx.stage_ids == stage_ids && m_last_gfx.topology == state.topology &&
@@ -1392,7 +1393,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	auto& pipeline        = iter->second;
 	const auto update_last_gfx = [&] {
 		if (!tessellation && !mesh) {
-			m_last_gfx.ctx                      = &ctx;
+			m_last_gfx.context_id               = ctx.ContextId();
 			m_last_gfx.pipeline_static_gen      = ctx.PipelineStaticGen();
 			m_last_gfx.rt_gen                   = ctx.RtGen();
 			m_last_gfx.prim_gen                 = user_config.PrimGen();

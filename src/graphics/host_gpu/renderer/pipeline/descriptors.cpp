@@ -735,39 +735,6 @@ void RenderExecutor::ResetBindings() {
 	m_bound_images.clear();
 }
 
-static std::array<uint64_t, 2> PackImageResourceKey(const ShaderRecompiler::IR::ImageResource& r) {
-	const uint64_t w0 = static_cast<uint64_t>(r.resource_class) |
-	                    (static_cast<uint64_t>(r.numeric_class) << 3u) |
-	                    (static_cast<uint64_t>(r.dimension) << 6u) |
-	                    (static_cast<uint64_t>(r.mip_mode) << 11u) |
-	                    (static_cast<uint64_t>(r.conversion_format) << 14u) |
-	                    (static_cast<uint64_t>(r.srgb_decode) << 22u) |
-	                    (static_cast<uint64_t>(r.read) << 30u) |
-	                    (static_cast<uint64_t>(r.written) << 31u) |
-	                    (static_cast<uint64_t>(r.atomic) << 32u) |
-	                    (static_cast<uint64_t>(r.atomic64) << 33u) |
-	                    (static_cast<uint64_t>(r.unfiltered_access_only) << 34u) |
-	                    (static_cast<uint64_t>(r.sample_access_only) << 35u) |
-	                    (static_cast<uint64_t>(r.depth_compare) << 36u) |
-	                    (static_cast<uint64_t>(r.skip_degamma) << 37u) |
-	                    (static_cast<uint64_t>(r.cube) << 38u) |
-	                    (static_cast<uint64_t>(r.r128) << 39u) |
-	                    (static_cast<uint64_t>(r.heap) << 40u);
-	const uint64_t w1 = static_cast<uint64_t>(r.shader_swizzle) |
-	                    (static_cast<uint64_t>(r.mip_count) << 32u);
-	return {w0, w1};
-}
-
-static size_t TextureBindingCacheSlot(const std::array<uint64_t, 2>&               rk,
-                                      const ShaderRecompiler::IR::DescriptorValue& val) {
-	struct KeyBytes {
-		std::array<uint64_t, 2>               rk;
-		ShaderRecompiler::IR::DescriptorValue val;
-	} key {rk, val};
-	const uint64_t h = XXH3_64bits(&key, sizeof(key));
-	return static_cast<size_t>(h & ((size_t {1} << 10u) - 1u));
-}
-
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -795,32 +762,11 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		if (m_lod_stats || source.module != runtime.module->id ||
 		    source.value != snapshot.images[i] ||
 		    !resolve_cache.Reuse(image.image_id, image.desc.stamp)) {
-			bool cache_hit = false;
-			if (!m_lod_stats) {
-				const auto rk    = PackImageResourceKey(program.info.images[i]);
-				auto&      cslot = m_texture_binding_cache[TextureBindingCacheSlot(
-                    rk, snapshot.images[i])];
-				if (cslot.valid && cslot.resource_key == rk &&
-				    cslot.value == snapshot.images[i] &&
-				    resolve_cache.Reuse(cslot.binding.image_id, cslot.binding.desc.stamp)) {
-					source    = {snapshot.images[i], runtime.module->id};
-					image     = cslot.binding;
-					cache_hit = true;
-				}
-			}
-			if (!cache_hit) {
-				source       = {snapshot.images[i], runtime.module->id};
-				auto binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
-				binding.mip_views.swap(image.mip_views);
-				binding.mip_views.clear();
-				image = std::move(binding);
-				if (!m_lod_stats && image.image_id && image.mip_views.empty()) {
-					const auto rk    = PackImageResourceKey(program.info.images[i]);
-					auto&      cslot = m_texture_binding_cache[TextureBindingCacheSlot(
-                        rk, snapshot.images[i])];
-					cslot = {rk, snapshot.images[i], image, true};
-				}
-			}
+			source       = {snapshot.images[i], runtime.module->id};
+			auto binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
+			binding.mip_views.swap(image.mip_views);
+			binding.mip_views.clear();
+			image = std::move(binding);
 		}
 		BindImage(image.image_id, image.desc.type == TextureCache::BindingType::Storage);
 	}
@@ -1036,19 +982,6 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 				binding.view_resolve_epoch = resolve_epoch;
 				binding.view_tex_inv_epoch = tex_inv_epoch;
 				binding.view_draw_window   = draw_window;
-				if (!m_lod_stats && !resource.heap && binding.mip_views.empty()) {
-					const auto rk    = PackImageResourceKey(resource);
-					auto&      cslot = m_texture_binding_cache[TextureBindingCacheSlot(
-                        rk, snapshot.images[i])];
-					if (cslot.valid && cslot.resource_key == rk &&
-					    cslot.value == snapshot.images[i] &&
-					    cslot.binding.image_id == binding.image_id) {
-						cslot.binding.image_view         = binding.image_view;
-						cslot.binding.view_resolve_epoch = resolve_epoch;
-						cslot.binding.view_tex_inv_epoch = tex_inv_epoch;
-						cslot.binding.view_draw_window   = draw_window;
-					}
-				}
 			}
 		}
 	}

@@ -319,7 +319,7 @@ private:
 
 	struct CachedRenderTargets {
 		bool                                                   valid                = false;
-		const HW::Context*                                     ctx                  = nullptr;
+		uint64_t                                               context_id           = 0;
 		uint64_t                                               rt_gen               = 0;
 		uint64_t                                               resolve_epoch        = 0;
 		uint64_t                                               host_epoch           = 0;
@@ -364,14 +364,6 @@ private:
 	};
 	static constexpr uint32_t COMMITTED_SPAN_BITS = 10;
 
-	struct CachedTextureBinding {
-		std::array<uint64_t, 2>               resource_key {};
-		ShaderRecompiler::IR::DescriptorValue value {};
-		TextureBinding                        binding {};
-		bool                                  valid = false;
-	};
-	static constexpr uint32_t TEXTURE_BINDING_CACHE_BITS = 10;
-
 	RenderContext&                        m_context;
 	bool                                  m_lod_stats = Config::LodStatsEnabled();
 	GraphicsBindings                      m_graphics_bindings;
@@ -381,7 +373,6 @@ private:
 	CachedIndexBuffer                     m_cached_ib;
 	std::array<CachedClampRange, 1u << CLAMP_CACHE_BITS>       m_clamp_cache {};
 	std::array<CommittedSpan, 1u << COMMITTED_SPAN_BITS>       m_committed_spans {};
-	std::array<CachedTextureBinding, 1u << TEXTURE_BINDING_CACHE_BITS> m_texture_binding_cache {};
 	bool                                  m_rt_cache_hit            = false;
 	uint64_t                              m_last_ps_bindings_epoch  = 0;
 	const ShaderModule*                   m_last_ps_bindings_module = nullptr;
