@@ -68,6 +68,40 @@ private:
 	std::atomic_flag& m_lock;
 };
 
+struct alignas(64) ShardLock {
+	std::atomic_flag flag = ATOMIC_FLAG_INIT;
+};
+
+class MultiShardSpinGuard final {
+public:
+	MultiShardSpinGuard(std::array<ShardLock, TRACKER_REGION_SHARDS>& shards, size_t first,
+	                    size_t last) noexcept
+	    : m_shards(shards), m_first(first), m_last(last) {
+		for (size_t s = m_first; s < m_last; ++s) {
+			while (m_shards[s].flag.test_and_set(std::memory_order_acquire)) {
+#if defined(__x86_64__) || defined(_M_X64)
+				_mm_pause();
+#elif defined(_M_ARM64)
+				__yield();
+#elif defined(__aarch64__)
+				asm volatile("yield");
+#endif
+			}
+		}
+	}
+	~MultiShardSpinGuard() {
+		for (size_t s = m_last; s > m_first; --s) {
+			m_shards[s - 1].flag.clear(std::memory_order_release);
+		}
+	}
+	KYTY_CLASS_NO_COPY(MultiShardSpinGuard);
+
+private:
+	std::array<ShardLock, TRACKER_REGION_SHARDS>& m_shards;
+	size_t                                        m_first;
+	size_t                                        m_last;
+};
+
 void ValidateRange(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		Fatal("invalid range vaddr=0x%016" PRIx64 ", size=0x%016" PRIx64, vaddr, size);
@@ -128,8 +162,8 @@ struct PageManager::Impl {
 	static_assert(sizeof(PageState) == 2);
 
 	struct Region {
-		std::atomic_flag                    lock = ATOMIC_FLAG_INIT;
-		std::array<PageState, REGION_PAGES> pages;
+		std::array<ShardLock, TRACKER_REGION_SHARDS> shard_locks;
+		std::array<PageState, REGION_PAGES>          pages;
 	};
 
 	Impl() {
@@ -156,7 +190,7 @@ struct PageManager::Impl {
 
 	~Impl() {
 		for (const auto& region: region_storage) {
-			SpinGuard lock(region->lock);
+			MultiShardSpinGuard lock(region->shard_locks, 0, TRACKER_REGION_SHARDS);
 			for (auto& page: region->pages) {
 				if (page.write_watchers != 0 || page.access_watchers != 0) {
 					Fatal("destroyed with live page state");
@@ -195,11 +229,16 @@ struct PageManager::Impl {
 	template <bool track, bool is_read, bool masked>
 	void UpdateRegionWatchers(Region& region, uint64_t base_addr, size_t first, size_t last,
 	                          const RegionBits* mask = nullptr) {
-		SpinGuard lock(region.lock);
-		auto      perms                 = region.pages[first].Perms();
-		uint64_t  range_begin           = 0;
-		uint64_t  range_bytes           = 0;
-		uint64_t  potential_range_bytes = 0;
+		if (first >= last) {
+			return;
+		}
+		const size_t first_shard = first / TRACKER_SHARD_PAGES;
+		const size_t last_shard  = (last - 1) / TRACKER_SHARD_PAGES + 1;
+		MultiShardSpinGuard lock(region.shard_locks, first_shard, last_shard);
+		auto                perms                 = region.pages[first].Perms();
+		uint64_t            range_begin           = 0;
+		uint64_t            range_bytes           = 0;
+		uint64_t            potential_range_bytes = 0;
 
 		const auto release_pending = [&] {
 			if (range_bytes != 0) {

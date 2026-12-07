@@ -18,6 +18,7 @@ constexpr size_t   TRACKER_SHARD_PAGES  = 64;
 constexpr uint64_t TRACKER_SHARD_SIZE   = TRACKER_SHARD_PAGES * TRACKER_PAGE_SIZE;
 constexpr size_t   TRACKER_REGION_SHARDS = TRACKER_REGION_PAGES / TRACKER_SHARD_PAGES;
 static_assert(TRACKER_REGION_PAGES % TRACKER_SHARD_PAGES == 0);
+static_assert(TRACKER_SHARD_PAGES % 64 == 0);
 
 struct GuestRange {
 	uint64_t address = 0;
