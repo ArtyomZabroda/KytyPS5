@@ -217,13 +217,20 @@ Thread::CoreAllocationPlan Thread::ComputeCoreAllocationPlan(
 	} else {
 		const int core6_cpu = cores[plan.guest_core_indices.back()].siblings.back();
 		plan.guest_core6_cpus.push_back(core6_cpu);
-		for (const int cpu: plan.guest_all_cpus) {
-			if (cpu != core6_cpu) {
-				plan.guest_pool_cpus.push_back(cpu);
-			}
-		}
-		if (plan.guest_pool_cpus.empty()) {
+		if (plan.guest_core_indices.size() <= 4) {
+			// On constrained guest domains (<=4 physical cores, e.g. 6C/12T with 2 GPU cores),
+			// keep Core 6 threads contained on core6_cpu without starving the main guest worker
+			// pool of its idle capacity.
 			plan.guest_pool_cpus = plan.guest_all_cpus;
+		} else {
+			for (const int cpu: plan.guest_all_cpus) {
+				if (cpu != core6_cpu) {
+					plan.guest_pool_cpus.push_back(cpu);
+				}
+			}
+			if (plan.guest_pool_cpus.empty()) {
+				plan.guest_pool_cpus = plan.guest_all_cpus;
+			}
 		}
 	}
 
@@ -305,13 +312,21 @@ int Thread::AdaptiveGpuBudgetController::Update(double gpu_primary_util,
 uint64_t Thread::DominantGuestThreadController::Update(uint64_t top1_tid, double top1_util,
                                                        double top2_util, double isolated_util,
                                                        double other_guest_util_cores,
-                                                       bool   can_isolate) {
+                                                       bool   can_isolate,
+                                                       int    remaining_pool_logical_cpus) {
 	if (!can_isolate) {
 		Reset();
 		return 0;
 	}
 
-	const bool top1_dominant = top1_tid != 0 && top1_util >= 0.80 &&
+	const bool pool_saturated =
+	    remaining_pool_logical_cpus > 0 &&
+	    other_guest_util_cores >= 0.72 * static_cast<double>(remaining_pool_logical_cpus);
+	const bool pool_overloaded =
+	    remaining_pool_logical_cpus > 0 &&
+	    other_guest_util_cores >= 0.82 * static_cast<double>(remaining_pool_logical_cpus);
+
+	const bool top1_dominant = !pool_saturated && top1_tid != 0 && top1_util >= 0.80 &&
 	                           other_guest_util_cores >= 0.50 && (top1_util - top2_util) >= 0.15;
 
 	if (top1_dominant && top1_tid != m_isolated_tid) {
@@ -334,12 +349,17 @@ uint64_t Thread::DominantGuestThreadController::Update(uint64_t top1_tid, double
 	}
 
 	if (m_isolated_tid != 0) {
+		if (pool_overloaded) {
+			Reset();
+			return 0;
+		}
 		const bool uniform_parallel = top2_util >= 0.78 && (top1_util - top2_util) < 0.10;
-		const bool release_cond =
-		    isolated_util < 0.65 || other_guest_util_cores < 0.25 || uniform_parallel;
+		const bool release_cond = isolated_util < 0.65 || other_guest_util_cores < 0.25 ||
+		                          uniform_parallel || pool_saturated;
 		if (release_cond) {
 			++m_release_streak;
-			if (m_release_streak >= 4) {
+			const int release_threshold = pool_saturated ? 2 : 4;
+			if (m_release_streak >= release_threshold) {
 				Reset();
 			}
 		} else {
@@ -940,9 +960,17 @@ private:
 				}
 			}
 			const double other_guest_util = std::max(0.0, total_guest_thread_util - top1_util);
+			const bool   can_isolate      = CanIsolateDominantGuestUnlocked();
+			int          remaining_pool_logical = 0;
+			if (can_isolate) {
+				const int iso_sibs =
+				    static_cast<int>(m_cores[m_plan.guest_core_indices[0]].siblings.size());
+				remaining_pool_logical =
+				    std::max(0, static_cast<int>(m_plan.guest_pool_cpus.size()) - iso_sibs);
+			}
 			const uint64_t next_isolated = m_dominant_controller.Update(
-			    top1_tid, top1_util, top2_util, isolated_util, other_guest_util,
-			    CanIsolateDominantGuestUnlocked());
+			    top1_tid, top1_util, top2_util, isolated_util, other_guest_util, can_isolate,
+			    remaining_pool_logical);
 			if (next_isolated != m_isolated_guest_tid) {
 				m_isolated_guest_tid = next_isolated;
 				need_reapply         = true;

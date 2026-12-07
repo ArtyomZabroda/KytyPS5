@@ -396,9 +396,23 @@ TEST(KernelThread, DominantGuestThreadControllerHysteresis) {
 	EXPECT_EQ(ctrl.Update(100, 0.50, 0.20, 0.50, 1.0, true), 0u);
 
 	// Topology unable to isolate immediately resets.
-	EXPECT_EQ(ctrl.Update(200, 0.92, 0.20, 0.0, 1.5, true), 0u);
-	EXPECT_EQ(ctrl.Update(200, 0.92, 0.20, 0.0, 1.5, true), 200u);
-	EXPECT_EQ(ctrl.Update(200, 0.92, 0.20, 0.92, 1.5, false), 0u);
+	EXPECT_EQ(ctrl.Update(200, 0.92, 0.20, 0.0, 1.5, true, 6), 0u);
+	EXPECT_EQ(ctrl.Update(200, 0.92, 0.20, 0.0, 1.5, true, 6), 200u);
+	EXPECT_EQ(ctrl.Update(200, 0.92, 0.20, 0.92, 1.5, false, 6), 0u);
+
+	// Saturated remaining guest pool (>=72% of remaining logical CPUs) blocks promotion and
+	// releases quickly (>=82% releases immediately, 72-82% releases in 2 ticks).
+	EXPECT_EQ(ctrl.Update(300, 0.90, 0.40, 0.0, 4.5, true, 6), 0u);
+	EXPECT_EQ(ctrl.Update(300, 0.90, 0.40, 0.0, 4.5, true, 6), 0u);
+
+	EXPECT_EQ(ctrl.Update(300, 0.90, 0.25, 0.0, 2.5, true, 6), 0u);
+	EXPECT_EQ(ctrl.Update(300, 0.90, 0.25, 0.0, 2.5, true, 6), 300u);
+	EXPECT_EQ(ctrl.Update(300, 0.90, 0.40, 0.90, 4.5, true, 6), 300u);
+	EXPECT_EQ(ctrl.Update(300, 0.90, 0.40, 0.90, 4.5, true, 6), 0u);
+
+	EXPECT_EQ(ctrl.Update(300, 0.90, 0.25, 0.0, 2.5, true, 6), 0u);
+	EXPECT_EQ(ctrl.Update(300, 0.90, 0.25, 0.0, 2.5, true, 6), 300u);
+	EXPECT_EQ(ctrl.Update(300, 0.90, 0.42, 0.90, 5.1, true, 6), 0u);
 }
 
 TEST(KernelThread, KernelPriorityReflectsGuestPthreadSetprio) {

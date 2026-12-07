@@ -110,7 +110,8 @@ private:
 class DominantGuestThreadController {
 public:
 	uint64_t Update(uint64_t top1_tid, double top1_util, double top2_util, double isolated_util,
-	                double other_guest_util_cores, bool can_isolate);
+	                double other_guest_util_cores, bool can_isolate,
+	                int remaining_pool_logical_cpus = 0);
 	void     Reset() noexcept {
 		m_isolated_tid   = 0;
 		m_candidate_tid  = 0;
