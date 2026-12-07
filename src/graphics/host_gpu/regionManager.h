@@ -126,6 +126,9 @@ public:
 	}
 
 	[[nodiscard]] uint64_t ShardCpuDirtyEpoch(uint64_t offset, uint64_t size) const noexcept {
+		if (m_deferred_protects.load(std::memory_order_acquire) != 0) {
+			return 0;
+		}
 		if (offset == 0 && size == TRACKER_REGION_SIZE) {
 			return m_region_cpu_dirty_epoch.load(std::memory_order_acquire);
 		}
@@ -135,6 +138,28 @@ public:
 			epoch += m_shards[s].cpu_dirty_epoch.load(std::memory_order_acquire);
 		}
 		return epoch;
+	}
+
+	void BeginDeferredProtection() noexcept {
+		m_deferred_protects.fetch_add(1, std::memory_order_acq_rel);
+	}
+
+	[[nodiscard]] bool DeferredProtectionPending() const noexcept {
+		return m_deferred_protects.load(std::memory_order_acquire) != 0;
+	}
+
+	void ApplyDeferredProtection(uint64_t vaddr, uint64_t size) {
+		m_page_manager.ReapplyProtection(vaddr, size);
+		if (vaddr >= m_cpu_addr && vaddr < m_cpu_addr + TRACKER_REGION_SIZE && size != 0) {
+			const uint64_t offset = vaddr - m_cpu_addr;
+			const uint64_t bytes  = std::min(size, TRACKER_REGION_SIZE - offset);
+			const auto [first, last] = GetShardRange(offset, bytes);
+			for (size_t s = first; s < last; ++s) {
+				m_shards[s].cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
+			}
+			m_region_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
+		}
+		m_deferred_protects.fetch_sub(1, std::memory_order_acq_rel);
 	}
 
 	void LockShards(uint64_t offset, uint64_t size) noexcept {
@@ -410,6 +435,7 @@ private:
 	RegionBits                             m_sticky_cpu;
 	std::array<Shard, TRACKER_REGION_SHARDS> m_shards {};
 	std::atomic<uint64_t>                  m_region_cpu_dirty_epoch {1};
+	std::atomic<uint32_t>                  m_deferred_protects {0};
 	inline static std::atomic<uint64_t>    s_cpu_dirty_epoch {1};
 	inline static std::atomic<uint64_t>    s_gpu_clean_epoch {1};
 };

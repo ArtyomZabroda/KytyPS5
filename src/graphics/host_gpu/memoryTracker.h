@@ -8,9 +8,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -103,6 +105,48 @@ public:
 		});
 	}
 
+	struct DeferredProtect {
+		RegionManager* manager = nullptr;
+		uint64_t       address = 0;
+		uint64_t       size    = 0;
+	};
+
+	class UploadScope final {
+	public:
+		explicit UploadScope(bool enable = true) noexcept : m_enabled(enable && AsyncReprotectEnabled()) {
+			if (m_enabled) {
+				++s_upload_scope_depth;
+			}
+		}
+		~UploadScope() {
+			if (m_enabled) {
+				--s_upload_scope_depth;
+				if (s_upload_scope_depth == 0) {
+					ApplyDeferredProtections();
+				}
+			}
+		}
+		KYTY_CLASS_NO_COPY(UploadScope);
+
+	private:
+		bool m_enabled = false;
+	};
+
+	[[nodiscard]] static std::vector<DeferredProtect>& DeferredProtects() noexcept {
+		return s_deferred_protects;
+	}
+
+	static void ApplyDeferredProtections() {
+		auto& deferred = s_deferred_protects;
+		if (deferred.empty()) {
+			return;
+		}
+		for (const auto& item: deferred) {
+			item.manager->ApplyDeferredProtection(item.address, item.size);
+		}
+		deferred.clear();
+	}
+
 	// When `!is_written && sticky_tick != 0`, hot never-GPU-written pages remain CPU-dirty
 	// (unprotected) across uploads; returns whether any page in the range was kept sticky.
 	template <typename RangeFunc, typename UploadFunc>
@@ -110,23 +154,36 @@ public:
 	                        UploadFunc&& upload_func, uint32_t sticky_tick = 0) {
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
-		bool kept_sticky = false;
+		const bool defer       = !is_written && s_upload_scope_depth > 0;
+		bool       kept_sticky = false;
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			if (!is_written && !manager->IsModified<DirtySource::Cpu>(offset, bytes)) {
 				return;
 			}
 			manager->LockShards(offset, bytes);
+			std::vector<PageManager::DeferredRange> local_ranges;
+			if (defer) {
+				PageManager::SetDeferredWriteProtectSink(&local_ranges);
+			}
 			if (!is_written && sticky_tick != 0) {
 				kept_sticky |= manager->ForEachCpuDirtyRangeKeepingSticky(offset, bytes, sticky_tick,
 				                                                          range_func);
 			} else {
 				manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
 			}
+			if (defer) {
+				PageManager::SetDeferredWriteProtectSink(nullptr);
+				for (const auto& r: local_ranges) {
+					manager->BeginDeferredProtection();
+					s_deferred_protects.push_back({manager, r.address, r.size});
+				}
+			}
 			if (!is_written) {
 				manager->UnlockShards(offset, bytes);
 			}
 		});
 		upload_func();
+		ApplyDeferredProtections();
 		if (is_written) {
 			Iterate<false>(vaddr, size,
 			               [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
@@ -172,6 +229,17 @@ private:
 
 	static void    ValidateRange(uint64_t vaddr, uint64_t size);
 	RegionManager* GetOrCreateRegion(uint64_t index);
+
+	static bool AsyncReprotectEnabled() noexcept {
+		static const bool enabled = [] {
+			const char* env = std::getenv("KYTY_ASYNC_REPROTECT");
+			return env == nullptr || env[0] != '0';
+		}();
+		return enabled;
+	}
+
+	inline static thread_local uint32_t                     s_upload_scope_depth = 0;
+	inline static thread_local std::vector<DeferredProtect> s_deferred_protects;
 
 	std::unique_ptr<std::atomic<RegionManager*>[]> m_regions;
 	std::vector<std::unique_ptr<RegionManager>>    m_region_storage;

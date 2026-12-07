@@ -201,6 +201,7 @@ void BufferCache::ChangeRegister(BufferId id) {
 		m_buffers.emplace(buffer.CpuAddress(), id);
 		m_total_used_memory += buffer.Size();
 		buffer.lru_id        = m_lru_cache.Insert(id, m_gc_tick);
+		buffer.lru_tick      = m_gc_tick;
 		buffer.last_gpu_tick = m_scheduler.CurrentTick();
 		std::vector<vk::DeviceAddress> addresses;
 		addresses.reserve(size_pages);
@@ -221,7 +222,10 @@ void BufferCache::ChangeRegister(BufferId id) {
 }
 
 void BufferCache::TouchBuffer(Buffer& buffer) {
-	m_lru_cache.Touch(buffer.lru_id, m_gc_tick);
+	if (buffer.lru_tick < m_gc_tick) {
+		buffer.lru_tick = m_gc_tick;
+		m_lru_cache.Touch(buffer.lru_id, m_gc_tick);
+	}
 	buffer.last_gpu_tick = m_scheduler.CurrentTick();
 }
 
@@ -913,6 +917,9 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	// Draw/dispatch bindings always clean and re-protect CPU-dirty pages: leaving them sticky here
 	// would re-upload them on every EndDrawWindow() boundary. Sticky pages are restricted to
 	// SynchronizeBda(), which runs at submission/BDA boundaries.
+	const MemoryTracker::UploadScope upload_scope(!is_written && m_scheduler.HostCopies() != nullptr &&
+	                                              m_staging_buffer.IsCoherent() &&
+	                                              GuestGpu::IsGpuThread());
 	(void)m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
 	    [&](uint64_t address, uint64_t bytes) noexcept {
@@ -949,6 +956,42 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	    vk::BufferUsageFlagBits::eTransferSrc, [&](uint8_t* mapped, uint64_t base_offset) {
 		    const bool in_ring =
 		        hand_over && mapped >= ring.data() && mapped < ring.data() + ring.size();
+		    // KYTY_ASYNC_REPROTECT: queue deferred write protections on Thread_HostCopy strictly
+		    // ahead of the backing copies when every copy goes through HostCopyQueue; otherwise
+		    // apply them synchronously on Thread_Gpu before copying.
+		    if (auto& deferred = MemoryTracker::DeferredProtects(); !deferred.empty()) {
+			    bool can_queue = in_ring;
+			    if (can_queue) {
+				    size_t scan_first = 0;
+				    for (const auto& upload: uploads) {
+					    for (const auto& copy: copies.subspan(scan_first, upload.end - scan_first)) {
+						    const auto address = upload.buffer->CpuAddress() + copy.dstOffset;
+						    if (LibKernel::Memory::FindBackingPointer(address, copy.size) ==
+						        nullptr) {
+							    can_queue = false;
+							    break;
+						    }
+					    }
+					    if (!can_queue) {
+						    break;
+					    }
+					    scan_first = upload.end;
+				    }
+			    }
+			    for (const auto& item: deferred) {
+				    if (can_queue) {
+					    host_copies->Call(
+					        [](void* manager, uint64_t address, uint64_t size) {
+						        static_cast<RegionManager*>(manager)->ApplyDeferredProtection(
+						            address, size);
+					        },
+					        item.manager, item.address, item.size);
+				    } else {
+					    item.manager->ApplyDeferredProtection(item.address, item.size);
+				    }
+			    }
+			    deferred.clear();
+		    }
 		    size_t first = 0;
 		    for (const auto& upload: uploads) {
 			    for (auto& copy: copies.subspan(first, upload.end - first)) {

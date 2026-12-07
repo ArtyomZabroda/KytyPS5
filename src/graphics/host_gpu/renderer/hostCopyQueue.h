@@ -62,7 +62,14 @@ public:
 		if (size == 0) {
 			return;
 		}
-		QueueJob(destination, source, size);
+		QueueJob({destination, source, size, nullptr});
+		m_source_copies = m_queued + m_pending.count;
+	}
+
+	// Producer (Thread_Gpu): queues call(context, a, b) on Thread_HostCopy in strict FIFO order
+	// with copies (used by KYTY_ASYNC_REPROTECT to apply mprotect ahead of the backing copies).
+	void Call(void (*call)(void*, uint64_t, uint64_t), void* context, uint64_t a, uint64_t b) {
+		QueueJob({reinterpret_cast<void*>(a), context, static_cast<size_t>(b), call});
 		m_source_copies = m_queued + m_pending.count;
 	}
 
@@ -83,7 +90,7 @@ public:
 		std::memcpy(staged, source, size);
 		m_ring_offset += Common::AlignUp(size, size_t {16});
 		m_ring_users[m_ring_chunk] = m_queued + m_pending.count + 1;
-		QueueJob(destination, staged, size);
+		QueueJob({destination, staged, size, nullptr});
 	}
 
 	// Producer (Thread_Gpu): publishes any gathered batch and returns the total queued job count.
@@ -131,10 +138,13 @@ private:
 	static constexpr size_t RingChunkSize = size_t {128} << 10u;
 	static constexpr size_t RingChunks    = 64; // 8 MiB cached staging ring.
 
+	using CallFn = void (*)(void*, uint64_t, uint64_t);
+
 	struct Job {
 		void*       dst  = nullptr;
 		const void* src  = nullptr;
 		size_t      size = 0;
+		CallFn      call = nullptr;
 	};
 
 	struct Batch {
@@ -148,8 +158,8 @@ private:
 #endif
 	}
 
-	void QueueJob(void* destination, const void* source, size_t size) {
-		m_pending.jobs[m_pending.count++] = {destination, source, size};
+	void QueueJob(const Job& job) {
+		m_pending.jobs[m_pending.count++] = job;
 		if (m_pending.count == BatchSize) {
 			m_queued += m_pending.count;
 			PushBatch(m_pending, false);
@@ -235,7 +245,13 @@ private:
 			while (tail < head) {
 				const auto& batch = m_slots[tail & (RingSlots - 1)];
 				for (size_t i = 0; i < batch.count; ++i) {
-					std::memcpy(batch.jobs[i].dst, batch.jobs[i].src, batch.jobs[i].size);
+					const auto& job = batch.jobs[i];
+					if (job.call != nullptr) {
+						job.call(const_cast<void*>(job.src), reinterpret_cast<uint64_t>(job.dst),
+						         static_cast<uint64_t>(job.size));
+					} else {
+						std::memcpy(job.dst, job.src, job.size);
+					}
 				}
 				done += batch.count;
 				++tail;

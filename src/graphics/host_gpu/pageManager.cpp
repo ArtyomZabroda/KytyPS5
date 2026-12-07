@@ -108,6 +108,8 @@ void ValidateRange(uint64_t vaddr, uint64_t size) {
 	}
 }
 
+thread_local std::vector<PageManager::DeferredRange>* g_deferred_write_protect = nullptr;
+
 } // namespace
 
 struct PageManager::Impl {
@@ -242,7 +244,12 @@ struct PageManager::Impl {
 
 		const auto release_pending = [&] {
 			if (range_bytes != 0) {
-				Protect(base_addr + range_begin * PAGE_SIZE, range_bytes, perms);
+				if (track && !is_read && g_deferred_write_protect != nullptr) {
+					g_deferred_write_protect->push_back(
+					    {base_addr + range_begin * PAGE_SIZE, range_bytes});
+				} else {
+					Protect(base_addr + range_begin * PAGE_SIZE, range_bytes, perms);
+				}
 				range_bytes           = 0;
 				potential_range_bytes = 0;
 			}
@@ -283,6 +290,43 @@ struct PageManager::Impl {
 		release_pending();
 	}
 
+	void ReapplyProtection(uint64_t vaddr, uint64_t size) {
+		ValidateRange(vaddr, size);
+		const auto begin = Common::AlignDown(vaddr, PAGE_SIZE);
+		const auto end   = Common::AlignUp(vaddr + size, PAGE_SIZE);
+		for (auto chunk_begin = begin; chunk_begin < end;) {
+			const auto chunk_end   = std::min(end, Common::AlignUp(chunk_begin + 1, REGION_SIZE));
+			const auto region_base = Common::AlignDown(chunk_begin, REGION_SIZE);
+			if (auto* region = FindRegion(chunk_begin); region != nullptr) {
+				const auto   first       = static_cast<size_t>((chunk_begin - region_base) / PAGE_SIZE);
+				const auto   last        = static_cast<size_t>((chunk_end - region_base) / PAGE_SIZE);
+				const size_t first_shard = first / TRACKER_SHARD_PAGES;
+				const size_t last_shard  = (last - 1) / TRACKER_SHARD_PAGES + 1;
+				MultiShardSpinGuard lock(region->shard_locks, first_shard, last_shard);
+				size_t              run_begin = first;
+				auto                run_perms = Common::VirtualMemory::Mode::ReadWrite;
+				bool                in_run    = false;
+				for (size_t page_index = first; page_index <= last; ++page_index) {
+					const bool watched =
+					    page_index < last && (region->pages[page_index].write_watchers != 0 ||
+					                          region->pages[page_index].access_watchers != 0);
+					const auto perms = watched ? region->pages[page_index].Perms() : run_perms;
+					if (in_run && (!watched || perms != run_perms)) {
+						Protect(region_base + run_begin * PAGE_SIZE,
+						        (page_index - run_begin) * PAGE_SIZE, run_perms);
+						in_run = false;
+					}
+					if (watched && !in_run) {
+						run_begin = page_index;
+						run_perms = perms;
+						in_run    = true;
+					}
+				}
+			}
+			chunk_begin = chunk_end;
+		}
+	}
+
 	template <bool track, bool is_read>
 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size) {
 		ValidateRange(vaddr, size);
@@ -312,6 +356,14 @@ static_assert(std::atomic<void*>::is_always_lock_free);
 PageManager::PageManager(): m_impl(std::make_unique<Impl>()) {}
 
 PageManager::~PageManager() = default;
+
+void PageManager::SetDeferredWriteProtectSink(std::vector<DeferredRange>* sink) noexcept {
+	g_deferred_write_protect = sink;
+}
+
+void PageManager::ReapplyProtection(uint64_t vaddr, uint64_t size) {
+	m_impl->ReapplyProtection(vaddr, size);
+}
 
 template <bool track, bool is_read>
 void PageManager::UpdatePageWatchers(uint64_t vaddr, uint64_t size) {

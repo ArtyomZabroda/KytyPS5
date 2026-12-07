@@ -73,6 +73,7 @@ public:
 	bool     is_deleted    = false;
 	int      stream_score  = 0;
 	size_t   lru_id        = 0;
+	uint64_t lru_tick      = 0;
 	uint64_t last_gpu_tick = 0;
 	// Times the guest read this buffer's GPU-written bytes back through a fault.
 	uint32_t readback_hits = 0;
