@@ -242,7 +242,7 @@ TEST(KernelThread, SyntheticTopologyAllocationScalesAcrossCpus) {
 	EXPECT_EQ(c4_1.gpu_worker_cpus.size(), 1u);
 	EXPECT_FALSE(c4_1.gpu_pool_isolated);
 	EXPECT_EQ(c4_1.gpu_pool_worker_cpus.size(), 1u);
-	EXPECT_EQ(c4_1.guest_core6_cpus.size(), 1u);
+	EXPECT_EQ(c4_1.guest_core6_cpus.size(), c4_1.guest_all_cpus.size());
 
 	const auto c4_2 = ComputeCoreAllocationPlan(make_smt(4, 0, 0, 0), 2, 2);
 	EXPECT_EQ(c4_2.gpu_budget_max, 2);
@@ -400,19 +400,19 @@ TEST(KernelThread, DominantGuestThreadControllerHysteresis) {
 	EXPECT_EQ(ctrl.Update(200, 0.92, 0.20, 0.0, 1.5, true, 6), 200u);
 	EXPECT_EQ(ctrl.Update(200, 0.92, 0.20, 0.92, 1.5, false, 6), 0u);
 
-	// Saturated remaining guest pool (>=72% of remaining logical CPUs) blocks promotion and
-	// releases quickly (>=82% releases immediately, 72-82% releases in 2 ticks).
-	EXPECT_EQ(ctrl.Update(300, 0.90, 0.40, 0.0, 4.5, true, 6), 0u);
-	EXPECT_EQ(ctrl.Update(300, 0.90, 0.40, 0.0, 4.5, true, 6), 0u);
+	// Saturated remaining guest pool (>=58% of remaining logical CPUs) blocks promotion and
+	// releases quickly (>=68% releases immediately, 58-68% releases in 2 ticks).
+	EXPECT_EQ(ctrl.Update(300, 0.90, 0.40, 0.0, 3.6, true, 6), 0u);
+	EXPECT_EQ(ctrl.Update(300, 0.90, 0.40, 0.0, 3.6, true, 6), 0u);
 
 	EXPECT_EQ(ctrl.Update(300, 0.90, 0.25, 0.0, 2.5, true, 6), 0u);
 	EXPECT_EQ(ctrl.Update(300, 0.90, 0.25, 0.0, 2.5, true, 6), 300u);
-	EXPECT_EQ(ctrl.Update(300, 0.90, 0.40, 0.90, 4.5, true, 6), 300u);
-	EXPECT_EQ(ctrl.Update(300, 0.90, 0.40, 0.90, 4.5, true, 6), 0u);
+	EXPECT_EQ(ctrl.Update(300, 0.90, 0.35, 0.90, 3.6, true, 6), 300u);
+	EXPECT_EQ(ctrl.Update(300, 0.90, 0.35, 0.90, 3.6, true, 6), 0u);
 
 	EXPECT_EQ(ctrl.Update(300, 0.90, 0.25, 0.0, 2.5, true, 6), 0u);
 	EXPECT_EQ(ctrl.Update(300, 0.90, 0.25, 0.0, 2.5, true, 6), 300u);
-	EXPECT_EQ(ctrl.Update(300, 0.90, 0.42, 0.90, 5.1, true, 6), 0u);
+	EXPECT_EQ(ctrl.Update(300, 0.90, 0.42, 0.90, 4.2, true, 6), 0u);
 }
 
 TEST(KernelThread, KernelPriorityReflectsGuestPthreadSetprio) {

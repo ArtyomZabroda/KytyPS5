@@ -211,26 +211,22 @@ Thread::CoreAllocationPlan Thread::ComputeCoreAllocationPlan(
 		plan.guest_all_cpus.insert(plan.guest_all_cpus.end(), sibs.begin(), sibs.end());
 	}
 
-	if (plan.guest_core_indices.size() >= 7 || plan.guest_core_indices.size() < 2) {
+	if (plan.guest_core_indices.size() >= 7 || plan.guest_core_indices.size() <= 4) {
+		// On >=7 guest cores each PS5 core maps 1:1; on constrained guest domains (<=4 physical
+		// cores, e.g. 6C/12T with 2 GPU cores), let both Core 0-5 and Core 6 guest threads share
+		// the full guest domain symmetrically so neither pool starves on a single logical CPU.
 		plan.guest_pool_cpus  = plan.guest_all_cpus;
 		plan.guest_core6_cpus = plan.guest_all_cpus;
 	} else {
 		const int core6_cpu = cores[plan.guest_core_indices.back()].siblings.back();
 		plan.guest_core6_cpus.push_back(core6_cpu);
-		if (plan.guest_core_indices.size() <= 4) {
-			// On constrained guest domains (<=4 physical cores, e.g. 6C/12T with 2 GPU cores),
-			// keep Core 6 threads contained on core6_cpu without starving the main guest worker
-			// pool of its idle capacity.
+		for (const int cpu: plan.guest_all_cpus) {
+			if (cpu != core6_cpu) {
+				plan.guest_pool_cpus.push_back(cpu);
+			}
+		}
+		if (plan.guest_pool_cpus.empty()) {
 			plan.guest_pool_cpus = plan.guest_all_cpus;
-		} else {
-			for (const int cpu: plan.guest_all_cpus) {
-				if (cpu != core6_cpu) {
-					plan.guest_pool_cpus.push_back(cpu);
-				}
-			}
-			if (plan.guest_pool_cpus.empty()) {
-				plan.guest_pool_cpus = plan.guest_all_cpus;
-			}
 		}
 	}
 
@@ -321,10 +317,10 @@ uint64_t Thread::DominantGuestThreadController::Update(uint64_t top1_tid, double
 
 	const bool pool_saturated =
 	    remaining_pool_logical_cpus > 0 &&
-	    other_guest_util_cores >= 0.72 * static_cast<double>(remaining_pool_logical_cpus);
+	    other_guest_util_cores >= 0.58 * static_cast<double>(remaining_pool_logical_cpus);
 	const bool pool_overloaded =
 	    remaining_pool_logical_cpus > 0 &&
-	    other_guest_util_cores >= 0.82 * static_cast<double>(remaining_pool_logical_cpus);
+	    other_guest_util_cores >= 0.68 * static_cast<double>(remaining_pool_logical_cpus);
 
 	const bool top1_dominant = !pool_saturated && top1_tid != 0 && top1_util >= 0.80 &&
 	                           other_guest_util_cores >= 0.50 && (top1_util - top2_util) >= 0.15;
@@ -855,7 +851,7 @@ private:
 		uint64_t prev_spin_ns = g_gpu_pool_spin_ns.load(std::memory_order_relaxed);
 		while (true) {
 			std::unique_lock lock(m_mutex);
-			if (m_cv.wait_for(lock, std::chrono::milliseconds(500),
+			if (m_cv.wait_for(lock, std::chrono::milliseconds(250),
 			                  [this] { return m_stop_monitor; })) {
 				break;
 			}
@@ -1390,7 +1386,7 @@ private:
 		uint64_t prev_spin_ns = g_gpu_pool_spin_ns.load(std::memory_order_relaxed);
 		while (true) {
 			std::unique_lock lock(m_mutex);
-			if (m_cv.wait_for(lock, std::chrono::milliseconds(500),
+			if (m_cv.wait_for(lock, std::chrono::milliseconds(250),
 			                  [this] { return m_stop_monitor; })) {
 				break;
 			}
