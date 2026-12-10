@@ -8,6 +8,10 @@
 #include <mutex>
 #endif
 
+#ifdef __linux__
+#include <vector>
+#endif
+
 namespace Common {
 
 // Call on the main thread before starting other threads.
@@ -26,7 +30,54 @@ int ReserveCoreForCurrentThread();
 #ifdef __linux__
 // Gives the calling thread the affinity the process started with, which exec keeps.
 void RestoreProcessAffinity();
+// Probes whether RealtimeKit is available (without consuming its rate-limit budget).
+bool ProbeRealtimeKitAvailable();
+// Maps a PS5 guest priority (256=highest .. 767=lowest) to a Linux nice value.
+int GuestPriorityToLinuxNice(int ps5_priority);
+// Applies a Linux nice value to a thread (by Linux TID), using RealtimeKit on EACCES/EPERM.
+bool SetGuestThreadNice(uint64_t os_tid, int nice_value);
+// Returns the physical core topology (each entry is a sorted list of SMT sibling CPUs) available
+// to guest threads (excluding any core reserved for the host GPU thread).
+const std::vector<std::vector<int>>& GetGuestPhysicalCores();
+// Returns true when the host has fewer than 13 guest-available logical CPUs (and >= 2 physical
+// cores) and therefore designates one protected physical core that confirmed spin-waiting guest
+// threads can be evicted from.
+bool HasProtectedGuestCore();
+// Tests whether the thread's current affinity includes any SMT sibling of the protected core.
+bool CanThreadUseProtectedGuestCore(uint64_t os_tid);
+// Saved Linux cpu_set_t for reversible spin eviction.
+struct SavedCpuAffinity {
+	bool          valid = false;
+	unsigned char bytes[128] {};
+};
+// Evicts a confirmed spin-waiting guest thread from all SMT siblings of the protected physical
+// core while preserving the rest of its current affinity mask. Saves the prior mask in out_saved.
+// Returns false if the mask would not change, no CPUs would remain, or the syscall fails.
+bool EvictThreadFromProtectedCore(uint64_t os_tid, SavedCpuAffinity* out_saved);
+// Restores a previously saved thread affinity mask.
+bool RestoreThreadAffinity(uint64_t os_tid, SavedCpuAffinity* saved);
 #endif
+
+// Gives the calling host GPU command-processor thread elevated priority (nice -10 via RealtimeKit
+// on Linux when available).
+void BoostCurrentThreadForGpu();
+
+// Temporarily restores the initial process CPU affinity for the calling thread (so host helper
+// threads spawned from a restricted guest thread, such as SDL/PulseAudio, do not inherit guest
+// restrictions), then restores the thread's previous affinity on destruction.
+class ScopedProcessAffinity {
+public:
+	ScopedProcessAffinity();
+	~ScopedProcessAffinity();
+
+	KYTY_CLASS_NO_COPY(ScopedProcessAffinity);
+
+private:
+#ifdef __linux__
+	bool          m_restore = false;
+	unsigned char m_saved[128] {};
+#endif
+};
 
 } // namespace Thread
 

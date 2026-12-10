@@ -10,10 +10,25 @@
 #include <tuple>
 
 #ifdef __linux__
+#include <cstring>
+#include <dlfcn.h>
 #include <fstream>
 #include <map>
 #include <sched.h>
 #include <string>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static const cpu_set_t& GetInitialProcessAffinity() {
+	static const auto initial = []() -> cpu_set_t {
+		cpu_set_t allowed {};
+		CPU_ZERO(&allowed);
+		sched_getaffinity(0, sizeof(allowed), &allowed);
+		return allowed;
+	}();
+	return initial;
+}
 
 struct CoreReservation {
 	cpu_set_t allowed {};
@@ -71,6 +86,60 @@ static const CoreReservation& GetCoreReservation() {
 		return {allowed, best->second.cpus, best->second.lowest};
 	}();
 	return reservation;
+}
+
+struct GuestCpuPool {
+	std::vector<std::vector<int>> cores;
+	cpu_set_t                     all_guest_cpus {};
+	cpu_set_t                     spin_allowed_cpus {};
+	bool                          has_protected_core = false;
+};
+
+static const GuestCpuPool& GetGuestCpuPool() {
+	static const auto pool = []() -> GuestCpuPool {
+		GuestCpuPool out;
+		CPU_ZERO(&out.all_guest_cpus);
+		CPU_ZERO(&out.spin_allowed_cpus);
+
+		const auto& res = GetCoreReservation();
+		if (res.first >= 0) {
+			CPU_XOR(&out.all_guest_cpus, &res.allowed, &res.cpus);
+		} else if (sched_getaffinity(0, sizeof(out.all_guest_cpus), &out.all_guest_cpus) != 0) {
+			return out;
+		}
+
+		std::map<int, std::vector<int>> by_core;
+		for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+			if (!CPU_ISSET(cpu, &out.all_guest_cpus)) {
+				continue;
+			}
+			const auto path  = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/";
+			int        first = 0;
+			if (!(std::ifstream(path + "topology/thread_siblings_list") >> first)) {
+				return out;
+			}
+			by_core[first].push_back(cpu);
+		}
+
+		out.cores.reserve(by_core.size());
+		for (auto& [first, cpus]: by_core) {
+			std::ranges::sort(cpus);
+			out.cores.push_back(std::move(cpus));
+		}
+
+		// Designate one protected physical core (all of its SMT siblings) on hosts with fewer than
+		// 13 guest-available logical CPUs (e.g. 4C/8T, 6C/12T, 8C/8T), where PS5's 13 guest threads
+		// oversubscribe the host. Pick the last physical core (avoiding core 0 interrupts).
+		if (out.cores.size() >= 2 && CPU_COUNT(&out.all_guest_cpus) < 13) {
+			out.spin_allowed_cpus = out.all_guest_cpus;
+			for (int cpu: out.cores.back()) {
+				CPU_CLR(cpu, &out.spin_allowed_cpus);
+			}
+			out.has_protected_core = CPU_COUNT(&out.spin_allowed_cpus) > 0;
+		}
+		return out;
+	}();
+	return pool;
 }
 #endif
 
@@ -193,7 +262,9 @@ static std::thread::id g_main_thread;
 void InitializeThreads() {
 	g_main_thread = std::this_thread::get_id();
 #ifdef __linux__
+	GetInitialProcessAffinity();
 	GetCoreReservation();
+	GetGuestCpuPool();
 #endif
 }
 
@@ -244,7 +315,236 @@ void Thread::RestoreProcessAffinity() {
 		sched_setaffinity(0, sizeof(core.allowed), &core.allowed);
 	}
 }
+
+static std::atomic_bool g_rtkit_available {false};
+
+struct RtKitSdBus;
+
+class RtKitClient {
+public:
+	using OpenSystemFn     = int (*)(RtKitSdBus**);
+	using CallMethodFn     = int (*)(RtKitSdBus*, const char*, const char*, const char*,
+	                                 const char*, void*, void**, const char*, ...);
+	using GetPropTrivialFn = int (*)(RtKitSdBus*, const char*, const char*, const char*,
+	                                 const char*, void*, char, void*);
+	using UnrefFn          = RtKitSdBus* (*)(RtKitSdBus*);
+
+	~RtKitClient() {
+		if (m_bus != nullptr && m_unref != nullptr) {
+			m_unref(m_bus);
+		}
+		if (m_lib != nullptr) {
+			dlclose(m_lib);
+		}
+	}
+
+	bool Probe() {
+		std::lock_guard lock(m_mutex);
+		EnsureConnected();
+		if (m_bus == nullptr || m_get_prop == nullptr) {
+			return false;
+		}
+		int32_t   min_nice = 0;
+		const int r        = m_get_prop(m_bus, "org.freedesktop.RealtimeKit1",
+		                                "/org/freedesktop/RealtimeKit1",
+		                                "org.freedesktop.RealtimeKit1", "MinNiceLevel", nullptr,
+		                                'i', &min_nice);
+		return r >= 0 && min_nice <= -6;
+	}
+
+	bool SetNice(uint64_t tid, int nice_val) {
+		std::lock_guard lock(m_mutex);
+		EnsureConnected();
+		if (m_bus == nullptr || m_call_method == nullptr) {
+			return false;
+		}
+		const int result = m_call_method(
+		    m_bus, "org.freedesktop.RealtimeKit1", "/org/freedesktop/RealtimeKit1",
+		    "org.freedesktop.RealtimeKit1", "MakeThreadHighPriority", nullptr, nullptr, "ti", tid,
+		    static_cast<int32_t>(nice_val));
+		return result >= 0;
+	}
+
+private:
+	void EnsureConnected() {
+		if (m_initialized) {
+			return;
+		}
+		m_initialized = true;
+		m_lib         = dlopen("libsystemd.so.0", RTLD_LAZY);
+		if (m_lib != nullptr) {
+			m_open_system = reinterpret_cast<OpenSystemFn>(dlsym(m_lib, "sd_bus_open_system"));
+			m_call_method = reinterpret_cast<CallMethodFn>(dlsym(m_lib, "sd_bus_call_method"));
+			m_get_prop =
+			    reinterpret_cast<GetPropTrivialFn>(dlsym(m_lib, "sd_bus_get_property_trivial"));
+			m_unref = reinterpret_cast<UnrefFn>(dlsym(m_lib, "sd_bus_unref"));
+		}
+		if (m_open_system != nullptr && m_call_method != nullptr && m_unref != nullptr) {
+			if (m_open_system(&m_bus) < 0) {
+				m_bus = nullptr;
+			}
+		}
+	}
+
+	std::mutex       m_mutex;
+	void*            m_lib         = nullptr;
+	OpenSystemFn     m_open_system = nullptr;
+	CallMethodFn     m_call_method = nullptr;
+	GetPropTrivialFn m_get_prop    = nullptr;
+	UnrefFn          m_unref       = nullptr;
+	RtKitSdBus*      m_bus         = nullptr;
+	bool             m_initialized = false;
+};
+
+static RtKitClient& GetRtKitClient() {
+	static RtKitClient client;
+	return client;
+}
+
+bool Thread::ProbeRealtimeKitAvailable() {
+	const bool ok = GetRtKitClient().Probe();
+	g_rtkit_available.store(ok, std::memory_order_release);
+	return ok;
+}
+
+int Thread::GuestPriorityToLinuxNice(int ps5_priority) {
+	if (g_rtkit_available.load(std::memory_order_acquire)) {
+		if (ps5_priority <= 478) {
+			return -6;
+		}
+		if (ps5_priority <= 695) {
+			return -3;
+		}
+		if (ps5_priority <= 720) {
+			return 0;
+		}
+		return 6;
+	}
+	if (ps5_priority <= 478) {
+		return 0;
+	}
+	if (ps5_priority <= 695) {
+		return 2;
+	}
+	if (ps5_priority <= 720) {
+		return 6;
+	}
+	return 12;
+}
+
+bool Thread::SetGuestThreadNice(uint64_t os_tid, int nice_value) {
+	if (os_tid == 0) {
+		return false;
+	}
+	errno             = 0;
+	const int current = getpriority(PRIO_PROCESS, static_cast<id_t>(os_tid));
+	if (errno == 0 && current == nice_value) {
+		return true;
+	}
+	if (setpriority(PRIO_PROCESS, static_cast<id_t>(os_tid), nice_value) == 0) {
+		return true;
+	}
+	if (errno == EACCES || errno == EPERM) {
+		return GetRtKitClient().SetNice(os_tid, nice_value);
+	}
+	return false;
+}
+
+const std::vector<std::vector<int>>& Thread::GetGuestPhysicalCores() {
+	return GetGuestCpuPool().cores;
+}
+
+bool Thread::HasProtectedGuestCore() {
+	return GetGuestCpuPool().has_protected_core;
+}
+
+bool Thread::CanThreadUseProtectedGuestCore(uint64_t os_tid) {
+	const auto& pool = GetGuestCpuPool();
+	cpu_set_t current {};
+	if (os_tid == 0 || !pool.has_protected_core ||
+	    sched_getaffinity(static_cast<pid_t>(os_tid), sizeof(current), &current) != 0) {
+		return false;
+	}
+	return std::ranges::any_of(pool.cores.back(), [&](int cpu) { return CPU_ISSET(cpu, &current); });
+}
+
+bool Thread::EvictThreadFromProtectedCore(uint64_t os_tid, SavedCpuAffinity* out_saved) {
+	if (os_tid == 0 || out_saved == nullptr) {
+		return false;
+	}
+	const auto& pool = GetGuestCpuPool();
+	if (!pool.has_protected_core || pool.cores.empty()) {
+		return false;
+	}
+	static_assert(sizeof(out_saved->bytes) >= sizeof(cpu_set_t));
+	cpu_set_t prev {};
+	if (sched_getaffinity(static_cast<pid_t>(os_tid), sizeof(prev), &prev) != 0) {
+		return false;
+	}
+	cpu_set_t target = prev;
+	for (int cpu: pool.cores.back()) {
+		CPU_CLR(cpu, &target);
+	}
+	if (CPU_COUNT(&target) == 0 || CPU_EQUAL(&prev, &target)) {
+		return false;
+	}
+	if (sched_setaffinity(static_cast<pid_t>(os_tid), sizeof(target), &target) != 0) {
+		return false;
+	}
+	std::memcpy(out_saved->bytes, &prev, sizeof(prev));
+	out_saved->valid = true;
+	return true;
+}
+
+bool Thread::RestoreThreadAffinity(uint64_t os_tid, SavedCpuAffinity* saved) {
+	if (os_tid == 0 || saved == nullptr || !saved->valid) {
+		return false;
+	}
+	cpu_set_t prev {};
+	std::memcpy(&prev, saved->bytes, sizeof(prev));
+	if (sched_setaffinity(static_cast<pid_t>(os_tid), sizeof(prev), &prev) != 0) {
+		return false;
+	}
+	saved->valid = false;
+	return true;
+}
 #endif
+
+void Thread::BoostCurrentThreadForGpu() {
+#ifdef __linux__
+	const auto tid = static_cast<uint64_t>(syscall(SYS_gettid));
+	// Move Thread_Gpu off the protected core only if the nice boost succeeded. The boost lets
+	// it preempt spinning workers while leaving the protected core available for guest bursts.
+	if (SetGuestThreadNice(tid, -10) && HasProtectedGuestCore()) {
+		SavedCpuAffinity unused {};
+		EvictThreadFromProtectedCore(tid, &unused);
+	}
+#endif
+}
+
+Thread::ScopedProcessAffinity::ScopedProcessAffinity() {
+#ifdef __linux__
+	static_assert(sizeof(m_saved) >= sizeof(cpu_set_t));
+	cpu_set_t prev {};
+	if (sched_getaffinity(0, sizeof(prev), &prev) == 0) {
+		std::memcpy(m_saved, &prev, sizeof(prev));
+		const auto& initial = GetInitialProcessAffinity();
+		if (CPU_COUNT(&initial) > 0 && sched_setaffinity(0, sizeof(initial), &initial) == 0) {
+			m_restore = true;
+		}
+	}
+#endif
+}
+
+Thread::ScopedProcessAffinity::~ScopedProcessAffinity() {
+#ifdef __linux__
+	if (m_restore) {
+		cpu_set_t prev {};
+		std::memcpy(&prev, m_saved, sizeof(prev));
+		sched_setaffinity(0, sizeof(prev), &prev);
+	}
+#endif
+}
 
 int Thread::GetThreadIdUnique() {
 	static std::atomic<int> counter = 0;

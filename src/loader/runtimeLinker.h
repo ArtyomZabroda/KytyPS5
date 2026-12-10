@@ -151,8 +151,17 @@ public:
 
 	SymbolDatabase* Symbols() { return m_symbols.get(); }
 
+	struct ExecutableCodeWindow {
+		int32_t  program_id = -1;
+		uint64_t rva        = 0;
+		uint64_t win_start  = 0;
+		size_t   len        = 0;
+	};
+
 	static uint64_t ReadFromElf(Program* program, uint64_t vaddr);
 	Program*        FindProgramByAddr(uint64_t vaddr);
+	bool CopyExecutableCodeWindow(uint64_t cluster_start, uint64_t cluster_end, uint8_t* out_buf,
+	                              size_t out_capacity, ExecutableCodeWindow* out_info);
 	Program*        FindProgramById(int32_t id);
 	Program*        FindProgramByFileName(const std::filesystem::path& elf_name);
 	// The ids of the loaded programs in load order.

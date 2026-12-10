@@ -1493,6 +1493,56 @@ Program* RuntimeLinker::FindProgramByAddr(uint64_t vaddr) {
 	return nullptr;
 }
 
+bool RuntimeLinker::CopyExecutableCodeWindow(uint64_t cluster_start, uint64_t cluster_end,
+                                             uint8_t* out_buf, size_t out_capacity,
+                                             ExecutableCodeWindow* out_info) {
+	if (out_buf == nullptr || out_capacity == 0 || out_info == nullptr ||
+	    cluster_end < cluster_start) {
+		return false;
+	}
+
+	Common::LockGuard lock(m_mutex);
+
+	for (auto* p: m_programs) {
+		if (p == nullptr || p->elf == nullptr) {
+			continue;
+		}
+		const auto* ehdr = p->elf->GetEhdr();
+		const auto* phdr = p->elf->GetPhdr();
+		if (phdr == nullptr || ehdr == nullptr) {
+			continue;
+		}
+
+		for (Elf64_Half i = 0; i < ehdr->e_phnum; i++) {
+			if (phdr[i].p_type != PT_LOAD || (phdr[i].p_flags & PF_X) == 0 ||
+			    phdr[i].p_memsz == 0) {
+				continue;
+			}
+			const uint64_t seg_start = phdr[i].p_vaddr + p->base_vaddr;
+			const uint64_t seg_end   = seg_start + phdr[i].p_memsz;
+			if (cluster_start < seg_start || cluster_start >= seg_end) {
+				continue;
+			}
+
+			const uint64_t win_start =
+			    cluster_start > seg_start + 128 ? cluster_start - 128 : seg_start;
+			const uint64_t win_end = std::min(seg_end, cluster_end + 128);
+			if (win_end <= win_start || (win_end - win_start) > out_capacity) {
+				return false;
+			}
+			const auto len = static_cast<size_t>(win_end - win_start);
+			std::memcpy(out_buf, reinterpret_cast<const void*>(win_start), len);
+			out_info->program_id = p->unique_id;
+			out_info->rva        = cluster_start - p->base_vaddr;
+			out_info->win_start  = win_start;
+			out_info->len        = len;
+			return true;
+		}
+	}
+
+	return false;
+}
+
 void RuntimeLinker::StackTrace(uint64_t frame_ptr, uint64_t stack_ptr) {
 	void* stack[20];
 	int   depth = WalkGuestStack(frame_ptr, stack_ptr, stack, static_cast<int>(std::size(stack)));

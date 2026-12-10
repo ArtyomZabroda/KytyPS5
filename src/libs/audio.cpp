@@ -258,6 +258,7 @@ SDL_AudioFormat Audio::SdlFormat(Format format) {
 
 bool Audio::OpenSdlDevice(PortOut* port) {
 	EXIT_IF(port == nullptr);
+	Common::Thread::ScopedProcessAffinity host_affinity;
 
 	if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
 		LOGF("AudioOut: SDL audio init failed: %s\n", SDL_GetError());
@@ -634,6 +635,7 @@ void Audio::OpenSdlDevice(PortIn* port, Format format) {
 	if (name.empty()) {
 		return;
 	}
+	Common::Thread::ScopedProcessAffinity host_affinity;
 	if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
 		LOGF("AudioIn: SDL init failed: %s\n", SDL_GetError());
 		return;

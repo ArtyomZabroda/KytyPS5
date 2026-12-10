@@ -10,6 +10,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/timer.h"
+#include "kernel/guestSpinDetector.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -365,9 +366,9 @@ struct PthreadAttrPrivate {
 	bool           stack_user;
 	uint64_t       stack_map_addr;
 	size_t         stack_map_size;
-	int            policy;
-	int            guest_priority;
-	int            inherit_sched;
+	int              policy;
+	std::atomic<int> guest_priority;
+	int              inherit_sched;
 	int            solosched;
 	bool           detached;
 	pthread_attr_t p;
@@ -394,7 +395,10 @@ struct PthreadPrivate {
 	int                   unique_id;
 	std::atomic_bool      detached;
 	std::atomic<PthreadState> state {PthreadState::Retired};
-	uint64_t              host_thread_id;
+	std::atomic<uint64_t> host_thread_id {0};
+	const void*           last_trylock_mutex        = nullptr;
+	uint64_t              consecutive_trylock_ebusy = 0;
+	std::atomic<uint64_t> max_consecutive_hle_ebusy {0};
 	uintptr_t             guest_host_rbx;
 	uintptr_t             guest_host_rsp;
 	uintptr_t             guest_host_rbp;
@@ -598,6 +602,9 @@ public:
 	[[nodiscard]] thread_dtors_func_t GetThreadDtors() const { return m_thread_dtors; }
 	void SetThreadDtors(thread_dtors_func_t dtors) { m_thread_dtors = dtors; }
 
+	std::mutex           running_threads_mutex;
+	std::vector<Pthread> running_threads;
+
 private:
 	// Common::Mutex           m_mutex;
 	PthreadMutexattr      m_default_mutexattr      = nullptr;
@@ -615,6 +622,142 @@ static Pthread              g_pthread_main           = nullptr;
 PThreadContext*             g_pthread_context        = nullptr;
 thread_local uintptr_t      g_guest_entry_return_rsp = 0;
 static std::atomic<int32_t> g_pthread_thread_id      = 0;
+
+class RunningThreadRegistration {
+public:
+	explicit RunningThreadRegistration(Pthread thread): m_thread(thread) {
+		std::lock_guard lock(g_pthread_context->running_threads_mutex);
+		g_pthread_context->running_threads.push_back(m_thread);
+	}
+
+	~RunningThreadRegistration() {
+		std::lock_guard lock(g_pthread_context->running_threads_mutex);
+		std::erase(g_pthread_context->running_threads, m_thread);
+	}
+
+private:
+	Pthread m_thread;
+};
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+static std::vector<SpinCandidateSnapshot> SnapshotSpinCandidates() {
+	std::vector<SpinCandidateSnapshot> out;
+	if (g_pthread_context == nullptr) {
+		return out;
+	}
+	std::lock_guard lock(g_pthread_context->running_threads_mutex);
+	out.reserve(g_pthread_context->running_threads.size());
+	for (auto* thread: g_pthread_context->running_threads) {
+		if (thread == nullptr || thread->attr == nullptr) {
+			continue;
+		}
+		out.push_back({thread->host_thread_id.load(std::memory_order_acquire),
+		               thread->attr->guest_priority.load(std::memory_order_relaxed),
+		               thread->max_consecutive_hle_ebusy.exchange(0, std::memory_order_relaxed)});
+	}
+	return out;
+}
+
+class LinuxGuestThreadManager {
+public:
+	~LinuxGuestThreadManager() {
+		if (m_thread.joinable()) {
+			{
+				std::lock_guard lock(m_mutex);
+				m_stop = true;
+			}
+			m_cv.notify_one();
+			m_thread.join();
+		}
+	}
+
+	void EnsureStarted() {
+		std::call_once(m_once, [this]() {
+			m_thread = std::thread([this]() {
+				pthread_setname_np(pthread_self(), "KytySpawner");
+				Common::Thread::ProbeRealtimeKitAvailable();
+				{
+					std::lock_guard lock(m_mutex);
+					m_ready = true;
+				}
+				m_ready_cv.notify_one();
+
+				GuestSpinDetector detector;
+				auto              last_check = std::chrono::steady_clock::now();
+				std::unique_lock  lock(m_mutex);
+				while (true) {
+					m_cv.wait_for(lock, std::chrono::milliseconds(250),
+					              [this]() { return m_pending || m_stop; });
+					if (m_pending) {
+						m_result  = pthread_create(m_out_thread, m_attr, m_entry, m_arg);
+						m_pending = false;
+						m_done    = true;
+						m_done_cv.notify_one();
+						continue;
+					}
+					if (m_stop) {
+						return;
+					}
+					const auto now        = std::chrono::steady_clock::now();
+					const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+					                            now - last_check)
+					                            .count();
+					if (elapsed_ms >= 250 && g_pthread_context != nullptr) {
+						last_check = now;
+						lock.unlock();
+						detector.Tick(SnapshotSpinCandidates(),
+						              static_cast<double>(elapsed_ms) / 1000.0);
+						lock.lock();
+					}
+				}
+			});
+			std::unique_lock lock(m_mutex);
+			m_ready_cv.wait(lock, [this]() { return m_ready; });
+		});
+	}
+
+	int Create(pthread_t* out_thread, const pthread_attr_t* attr, void* (*entry)(void*),
+	           void* arg) {
+		EnsureStarted();
+		std::unique_lock lock(m_mutex);
+		m_busy_cv.wait(lock, [this]() { return !m_busy; });
+		m_busy       = true;
+		m_out_thread = out_thread;
+		m_attr       = attr;
+		m_entry      = entry;
+		m_arg        = arg;
+		m_done       = false;
+		m_pending    = true;
+		m_cv.notify_one();
+		m_done_cv.wait(lock, [this]() { return m_done; });
+		const int result = m_result;
+		m_busy           = false;
+		m_busy_cv.notify_one();
+		return result;
+	}
+
+private:
+	std::once_flag          m_once;
+	std::thread             m_thread;
+	std::mutex              m_mutex;
+	std::condition_variable m_cv;
+	std::condition_variable m_ready_cv;
+	std::condition_variable m_done_cv;
+	std::condition_variable m_busy_cv;
+	bool                    m_ready      = false;
+	bool                    m_stop       = false;
+	bool                    m_busy       = false;
+	bool                    m_pending    = false;
+	bool                    m_done       = false;
+	pthread_t*              m_out_thread = nullptr;
+	const pthread_attr_t*   m_attr       = nullptr;
+	void* (*m_entry)(void*)              = nullptr;
+	void* m_arg                          = nullptr;
+	int   m_result                       = 0;
+};
+
+static LinuxGuestThreadManager g_linux_thread_manager;
+#endif
 
 static Common::Mutex g_guest_stack_mutex;
 static uint64_t      g_guest_stack_last = 0;
@@ -981,6 +1124,7 @@ void PthreadInitSelfForMainThread() {
 	if (!Common::HostException::InitializeThreadSignalStack()) {
 		EXIT("Failed to initialize the thread signal stack\n");
 	}
+	g_linux_thread_manager.EnsureStarted();
 #endif
 
 	g_pthread_self = new PthreadPrivate {};
@@ -1002,8 +1146,14 @@ void PthreadInitSelfForMainThread() {
 #else
 	os_thread_id = GetHostThreadId();
 #endif
-	g_pthread_self->host_thread_id = os_thread_id;
-	g_pthread_main                 = g_pthread_self;
+	g_pthread_self->host_thread_id.store(os_thread_id, std::memory_order_release);
+	g_pthread_main = g_pthread_self;
+	thread_local RunningThreadRegistration registration(g_pthread_self);
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+	Common::Thread::SetGuestThreadNice(
+	    os_thread_id, Common::Thread::GuestPriorityToLinuxNice(
+	                      g_pthread_self->attr->guest_priority.load(std::memory_order_relaxed)));
+#endif
 
 	LOGF("\tPthread main self: id = %d, os_thread_id = %" PRIu64 ", stack_addr = 0x%016" PRIx64
 	     ", stack_size = %" PRIu64 "\n",
@@ -1772,9 +1922,30 @@ int KYTY_SYSV_ABI PthreadMutexTrylock(PthreadMutex* mutex) {
 	// LOGF("\tmutex trylock: %s, %d\n", (*mutex)->name.c_str(), result);
 
 	switch (result) {
-		case 0: return OK;
+		case 0:
+			if (g_pthread_self != nullptr) {
+				g_pthread_self->last_trylock_mutex        = nullptr;
+				g_pthread_self->consecutive_trylock_ebusy = 0;
+			}
+			return OK;
 		case EAGAIN: return KERNEL_ERROR_EAGAIN;
-		case EBUSY: return KERNEL_ERROR_EBUSY;
+		case EBUSY:
+			if (g_pthread_self != nullptr) {
+				if (g_pthread_self->last_trylock_mutex == *mutex) {
+					++g_pthread_self->consecutive_trylock_ebusy;
+				} else {
+					g_pthread_self->last_trylock_mutex        = *mutex;
+					g_pthread_self->consecutive_trylock_ebusy = 1;
+				}
+				const uint64_t streak = g_pthread_self->consecutive_trylock_ebusy;
+				uint64_t       prev =
+				    g_pthread_self->max_consecutive_hle_ebusy.load(std::memory_order_relaxed);
+				while (streak > prev &&
+				       !g_pthread_self->max_consecutive_hle_ebusy.compare_exchange_weak(
+				           prev, streak, std::memory_order_relaxed)) {
+				}
+			}
+			return KERNEL_ERROR_EBUSY;
 		case EINVAL:
 		default: return KERNEL_ERROR_EINVAL;
 	}
@@ -2136,6 +2307,8 @@ int KYTY_SYSV_ABI PthreadAttrSetschedparam(PthreadAttr* attr, const KernelSchedP
 	KernelSchedParam pparam {};
 	if (param->sched_priority <= 478) {
 		pparam.sched_priority = +2;
+	} else if (param->sched_priority <= 695) {
+		pparam.sched_priority = +1;
 	} else if (param->sched_priority >= 733) {
 		pparam.sched_priority = -2;
 	} else {
@@ -3042,7 +3215,7 @@ Pthread PthreadSwapSelfForSignal(Pthread thread) {
 }
 
 uint64_t PthreadGetHostThreadId(Pthread thread) {
-	return thread != nullptr ? thread->host_thread_id : 0;
+	return thread != nullptr ? thread->host_thread_id.load(std::memory_order_acquire) : 0;
 }
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
@@ -3173,10 +3346,14 @@ static void* RunThread(void* arg) {
 #else
 	os_thread_id = GetHostThreadId();
 #endif
-	thread->host_thread_id = os_thread_id;
+	thread->host_thread_id.store(os_thread_id, std::memory_order_release);
+	thread_local RunningThreadRegistration registration(thread);
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	// A thread created inside a guest signal handler starts with the dispatch signal blocked.
 	Common::HostException::SetGuestSignalDispatchBlocked(false);
+	Common::Thread::SetGuestThreadNice(
+	    os_thread_id, Common::Thread::GuestPriorityToLinuxNice(
+	                      thread->attr->guest_priority.load(std::memory_order_relaxed)));
 	if (!thread->name.empty()) {
 #if defined(__APPLE__)
 		pthread_setname_np(thread->name.substr(0, 63).c_str());
@@ -3258,11 +3435,20 @@ int KYTY_SYSV_ABI PthreadCreate(Pthread* thread, const PthreadAttr* attr,
 		created_thread->guest.thread_id = ++g_pthread_thread_id;
 		created_thread->pending_signal_mask.store(0, std::memory_order_relaxed);
 		created_thread->detached        = created_thread->attr->detached;
-		created_thread->unique_id       = -1;
-		created_thread->state           = PthreadState::Running;
+		created_thread->unique_id                 = -1;
+		created_thread->host_thread_id.store(0, std::memory_order_relaxed);
+		created_thread->last_trylock_mutex        = nullptr;
+		created_thread->consecutive_trylock_ebusy = 0;
+		created_thread->max_consecutive_hle_ebusy.store(0, std::memory_order_relaxed);
+		created_thread->state                     = PthreadState::Running;
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+		result = g_linux_thread_manager.Create(&created_thread->p, &created_thread->attr->p,
+		                                       RunThread, created_thread);
+#else
 		result =
 		    pthread_create(&created_thread->p, &created_thread->attr->p, RunThread, created_thread);
+#endif
 
 		if (result != 0) {
 			FreeGuestStack(created_thread->attr);
@@ -3498,6 +3684,8 @@ int KYTY_SYSV_ABI PthreadSetprio(Pthread thread, int prio) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	if (prio <= 478) {
 		param.sched_priority = +2;
+	} else if (prio <= 695) {
+		param.sched_priority = +1;
 	} else if (prio >= 733) {
 		param.sched_priority = -2;
 	} else {
@@ -3506,6 +3694,11 @@ int KYTY_SYSV_ABI PthreadSetprio(Pthread thread, int prio) {
 
 	if (pthread_setschedparam(thread->p, pol, &param) != 0) {
 		return KERNEL_ERROR_EINVAL;
+	}
+#elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+	const auto os_tid = thread->host_thread_id.load(std::memory_order_acquire);
+	if (os_tid != 0) {
+		Common::Thread::SetGuestThreadNice(os_tid, Common::Thread::GuestPriorityToLinuxNice(prio));
 	}
 #endif
 
@@ -4076,7 +4269,7 @@ int KYTY_SYSV_ABI pthread_setschedparam(LibKernel::Pthread thread, int policy,
 	}
 
 	int result = LibKernel::PthreadAttrSetschedpolicy(&thread->attr, policy);
-	result = (result == OK ? LibKernel::PthreadAttrSetschedparam(&thread->attr, param) : result);
+	result     = (result == OK ? LibKernel::PthreadSetprio(thread, param->sched_priority) : result);
 
 	return (result == OK ? 0 : LibKernel::KernelToPosix(result));
 }
